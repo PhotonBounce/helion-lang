@@ -82,19 +82,34 @@ pub fn compile_source(source: &str, stage: Stage) -> Result<CompilationResult, B
     let mut messages = Vec::new();
 
     // Stage 1: Lexing
-    let tokens = lexer::lex(source, &mut messages)?;
+    let tokens = match lexer::lex(source, &mut messages) {
+        Ok(t) => t,
+        Err(_e) => {
+            return Ok(CompilationResult { stage: Stage::Lex, success: false, messages });
+        }
+    };
     if stage == Stage::Lex {
         return Ok(CompilationResult { stage, success: messages.is_empty(), messages });
     }
 
     // Stage 2: Parsing
-    let ast = parser::parse(&tokens, &mut messages)?;
+    let ast = match parser::parse(&tokens, &mut messages) {
+        Ok(a) => a,
+        Err(_e) => {
+            return Ok(CompilationResult { stage: Stage::Parse, success: false, messages });
+        }
+    };
     if stage == Stage::Parse {
         return Ok(CompilationResult { stage, success: messages.is_empty(), messages });
     }
 
     // Stage 3: Type checking
-    let typed_ast = typecheck::check(&ast, &mut messages)?;
+    let _typed_ast = match typecheck::check(&ast, &mut messages) {
+        Ok(t) => t,
+        Err(_e) => {
+            return Ok(CompilationResult { stage: Stage::Typecheck, success: false, messages });
+        }
+    };
     if stage == Stage::Typecheck {
         return Ok(CompilationResult { stage, success: messages.is_empty(), messages });
     }
