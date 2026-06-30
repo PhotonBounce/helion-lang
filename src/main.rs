@@ -1,5 +1,6 @@
 use std::path::Path;
 use clap::{Parser as ClapParser, Subcommand};
+use colored::Colorize;
 use helion::{compile_file, Stage, VERSION};
 
 #[derive(ClapParser)]
@@ -24,7 +25,7 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
     },
-    /// Run the REPL
+    /// Run the interactive REPL
     Repl,
     /// Check a file for errors without compiling
     Check {
@@ -36,6 +37,20 @@ enum Commands {
     },
     /// Parse a file and print AST
     Parse {
+        file: String,
+    },
+    /// Start the Language Server Protocol (LSP) server
+    Lsp,
+    /// Format a Helion source file
+    Format {
+        file: String,
+    },
+    /// Generate documentation from a Helion source file
+    Doc {
+        file: String,
+    },
+    /// Run tests in a Helion source file
+    Test {
         file: String,
     },
     /// Show version information
@@ -62,6 +77,13 @@ impl From<CompileStage> for Stage {
 }
 
 fn main() {
+fn main() {
+    // Enable colored output on Windows
+    #[cfg(windows)]
+    {
+        colored::control::set_virtual_terminal(true).ok();
+    }
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -69,7 +91,10 @@ fn main() {
             compile(&file, stage.into(), output.as_deref());
         }
         Commands::Repl => {
-            run_repl();
+            if let Err(e) = run_repl() {
+                eprintln!("{} {}", "REPL error:".bright_red().bold(), e);
+                std::process::exit(1);
+            }
         }
         Commands::Check { file } => {
             compile(&file, Stage::Typecheck, None);
@@ -80,8 +105,20 @@ fn main() {
         Commands::Parse { file } => {
             compile(&file, Stage::Parse, None);
         }
+        Commands::Lsp => {
+            run_lsp();
+        }
+        Commands::Format { file } => {
+            format_file(&file);
+        }
+        Commands::Doc { file } => {
+            generate_doc(&file);
+        }
+        Commands::Test { file } => {
+            run_tests(&file);
+        }
         Commands::Version => {
-            println!("Helion Compiler {}", VERSION);
+            println!("{} {}", "Helion Compiler".bright_cyan().bold(), VERSION.bright_cyan());
             println!("A next-generation systems programming language");
             println!("Features: AI-native, formally verified, distributed-by-design");
         }
@@ -91,64 +128,144 @@ fn main() {
 fn compile(file: &str, stage: Stage, _output: Option<&str>) {
     let path = Path::new(file);
     if !path.exists() {
-        eprintln!("Error: File '{}' not found", file);
+        eprintln!("{} File '{}' not found", "Error:".bright_red().bold(), file.bright_yellow());
         std::process::exit(1);
     }
 
-    println!("Compiling '{}'...", file);
-    
+    println!("{} '{}'...", "Compiling".bright_blue().bold(), file.bright_cyan());
+
     match compile_file(path, stage) {
         Ok(result) => {
             if result.success {
-                println!("✓ Compilation successful (stage: {:?})", result.stage);
+                println!("{} Compilation successful (stage: {:?})", "✓".bright_green().bold(), result.stage);
             } else {
-                println!("✗ Compilation failed with errors:");
+                println!("{} Compilation failed with errors:", "✗".bright_red().bold());
                 for msg in &result.messages {
-                    println!("  {:?}", msg);
+                    print_compiler_message(msg);
                 }
             }
         }
         Err(e) => {
-            eprintln!("Error: {}", e);
+            eprintln!("{} {}", "Fatal error:".bright_red().bold(), e);
             std::process::exit(1);
         }
     }
 }
 
-fn run_repl() {
-    println!("Helion v{} REPL", VERSION);
-    println!("Type ':quit' to exit, ':help' for commands");
-    
-    // Simple REPL loop
-    loop {
-        print!("helion> ");
-        use std::io::{self, Write};
-        io::stdout().flush().unwrap();
-        
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input).is_err() {
-            break;
+fn print_compiler_message(msg: &helion::CompilerMessage) {
+    match msg {
+        helion::CompilerMessage::Error { span, message } => {
+            eprintln!(
+                "  {} {}:{} — {}",
+                "error:".bright_red().bold(),
+                span.line,
+                span.column,
+                message
+            );
         }
-        
-        let input = input.trim();
-        if input == ":quit" || input == ":q" {
-            break;
+        helion::CompilerMessage::Warning { span, message } => {
+            eprintln!(
+                "  {} {}:{} — {}",
+                "warning:".bright_yellow().bold(),
+                span.line,
+                span.column,
+                message
+            );
         }
-        if input == ":help" || input == ":h" {
-            println!("Commands:");
-            println!("  :quit, :q    Exit the REPL");
-            println!("  :help, :h    Show this help");
-            println!("  :type <expr> Show the type of an expression");
-            println!("  :intent <desc> Generate code from intent");
-            continue;
+        helion::CompilerMessage::Info { span, message } => {
+            eprintln!(
+                "  {} {}:{} — {}",
+                "info:".bright_blue().bold(),
+                span.line,
+                span.column,
+                message
+            );
         }
-        if input.is_empty() {
-            continue;
+        helion::CompilerMessage::AiSuggestion { span, suggestion, confidence } => {
+            eprintln!(
+                "  {} {}:{} — {} (confidence: {:.1}%)",
+                "suggestion:".bright_magenta().bold(),
+                span.line,
+                span.column,
+                suggestion,
+                confidence * 100.0
+            );
         }
-        
-        println!("// TODO: Evaluate expression in REPL");
-        println!("// Parsed: {}", input);
     }
-    
-    println!("Goodbye!");
+}
+
+fn run_repl() -> Result<(), Box<dyn std::error::Error>> {
+    let mut repl = helion::repl::Repl::new();
+    repl.run()
+}
+
+fn run_lsp() {
+    println!("{} {}", "Starting Helion LSP server".bright_cyan().bold(), VERSION);
+    println!("Communicating over stdin/stdout (JSON-RPC)");
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{} Failed to create async runtime: {}", "Error:".bright_red().bold(), e);
+            std::process::exit(1);
+        }
+    };
+
+    rt.block_on(helion::lsp::run_server());
+}
+
+fn format_file(file: &str) {
+    let path = Path::new(file);
+    if !path.exists() {
+        eprintln!("{} File '{}' not found", "Error:".bright_red().bold(), file.bright_yellow());
+        std::process::exit(1);
+    }
+
+    println!("{} '{}'...", "Formatting".bright_blue().bold(), file.bright_cyan());
+    match std::fs::read_to_string(path) {
+        Ok(source) => {
+            // TODO: Implement actual formatter
+            println!("{}", "// Formatted output (placeholder):".bright_black());
+            println!("{}", source);
+        }
+        Err(e) => {
+            eprintln!("{} Failed to read file: {}", "Error:".bright_red().bold(), e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn generate_doc(file: &str) {
+    let path = Path::new(file);
+    if !path.exists() {
+        eprintln!("{} File '{}' not found", "Error:".bright_red().bold(), file.bright_yellow());
+        std::process::exit(1);
+    }
+
+    println!("{} '{}'...", "Generating docs for".bright_blue().bold(), file.bright_cyan());
+    match std::fs::read_to_string(path) {
+        Ok(_source) => {
+            // TODO: Implement actual doc generation
+            println!("{}", "// Documentation generation (placeholder):".bright_black());
+            println!("Module: {}\n", path.file_stem().unwrap().to_string_lossy());
+            println!("  {}", "fn main() — Entry point".bright_green());
+        }
+        Err(e) => {
+            eprintln!("{} Failed to read file: {}", "Error:".bright_red().bold(), e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_tests(file: &str) {
+    let path = Path::new(file);
+    if !path.exists() {
+        eprintln!("{} File '{}' not found", "Error:".bright_red().bold(), file.bright_yellow());
+        std::process::exit(1);
+    }
+
+    println!("{} '{}'...", "Running tests in".bright_blue().bold(), file.bright_cyan());
+    // TODO: Implement actual test runner
+    println!("{}", "// Test runner (placeholder):".bright_black());
+    println!("  {}", "0 tests found, 0 passed, 0 failed".bright_yellow());
 }
