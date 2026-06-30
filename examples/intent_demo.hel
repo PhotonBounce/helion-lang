@@ -1,0 +1,64 @@
+module intent_demo;
+
+import std::io;
+import std::collections;
+
+// Intent-driven programming demonstration
+
+// Business analyst writes intent
+intent "Sort users by last login time, showing most recent first.
+       Handle null login times by placing them at the end.
+       Include user name and email in the result."
+fn sort_users_by_activity(users: Vec<User>) -> Vec<ActivityRecord>
+    by claude-3
+    verified {
+        preconditions { users.len() > 0 }
+        postconditions { result.is_sorted_by(|r| r.last_login, Descending) }
+    }
+
+// Developer-level intent
+intent "Implement a thread-safe cache with LRU eviction policy
+       using a hash map and doubly-linked list"
+fn lru_cache<K: Hash + Eq, V>(capacity: usize) -> Cache<K, V>
+    by gpt-4
+
+// Module-level intent
+intent "Build a distributed key-value store with strong consistency
+       using Raft consensus and CRDT merging for conflict resolution"
+module kv_store {
+    actor StoreNode {
+        state {
+            data: Map<String, LWWRegister<Value>>,
+        }
+        
+        handle get(key: String) -> Option<Value> {
+            self.data.get(key).map(|r| r.read())
+        }
+        
+        handle set(key: String, value: Value) {
+            self.data.get_mut(key).write(value);
+        }
+    }
+}
+
+// Data structures
+struct User {
+    name: String,
+    email: String,
+    last_login: Option<Timestamp>,
+}
+
+struct ActivityRecord {
+    name: String,
+    email: String,
+    last_login: Option<Timestamp>,
+}
+
+struct Cache<K, V> {
+    map: Map<K, Node<V>>,
+    head: Link<K>,
+    tail: Link<K>,
+    capacity: usize,
+}
+
+type Link<K> = Option<Rc<RefCell<Node<K>>>>;

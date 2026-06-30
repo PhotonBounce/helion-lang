@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+Cargo.lock
+*.swp
+*.swo
+*~
+.DS_Store
+.idea/
+.vscode/
+*.iml
+node_modules/
+dist/
+build/
+*.log
+.env
+.helion-cache/
+helion-repl-history

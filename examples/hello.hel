@@ -1,0 +1,19 @@
+module hello;
+
+import std::io;
+
+// Main entry point with IO capability
+fn main(cap: &IO) {
+    cap.println("Hello, Helion!");
+    cap.println("The future of programming is here.");
+}
+
+// Greeting function (borrowed by default)
+fn greet(name: &str) {
+    println("Hello, {name}!");
+}
+
+// AI-generated greeting
+intent "generate a personalized welcome message based on user preferences"
+fn welcome_message(user: &User) -> String
+    by gpt-4

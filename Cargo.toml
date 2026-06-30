@@ -1,0 +1,43 @@
+[package]
+name = "helion"
+version = "0.1.0-alpha"
+edition = "2021"
+authors = ["Helion Research Team <research@helion-lang.dev>"]
+description = "Helion Programming Language - Next-generation systems language with AI, verification, and distribution built-in"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/helion-lang/helion"
+readme = "README.md"
+keywords = ["language", "compiler", "ai", "verification", "distributed"]
+categories = ["compilers", "development-tools"]
+
+[dependencies]
+# Core
+thiserror = "1.0"
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Parser
+logos = "0.14"  # Fast lexer generator
+rowan = "0.16"  # Syntax tree library
+
+# Type system
+# z3 = "0.12"   # SMT solver (optional, for refinement types)
+
+# CLI
+clap = { version = "4.5", features = ["derive"] }
+ colored = "2.1"
+
+# Async
+ tokio = { version = "1.0", features = ["full"] }
+
+[dev-dependencies]
+insta = "1.39"  # Snapshot testing
+
+[[bin]]
+name = "helion"
+path = "src/main.rs"
+
+[lib]
+name = "helion"
+path = "src/lib.rs"

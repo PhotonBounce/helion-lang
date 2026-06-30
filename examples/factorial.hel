@@ -1,0 +1,40 @@
+module factorial;
+
+import std::core;
+
+// Factorial with dependent types
+// The return type is refined to be positive for positive inputs
+fn factorial(n: {x: UInt | x >= 0}) -> {y: UInt | y >= 1} {
+    if n <= 1 {
+        1
+    } else {
+        n * factorial(n - 1)
+    }
+}
+
+// Iterative version with loop invariant
+fn factorial_iter(n: UInt) -> UInt
+    requires { n >= 0 }
+    ensures { result >= 1 }
+{
+    let mut result = 1;
+    let mut i = 1;
+    
+    loop {
+        invariant { result == factorial(i - 1) && i <= n + 1 }
+        if i > n { break; }
+        result = result * i;
+        i = i + 1;
+    }
+    
+    result
+}
+
+// Generic version with trait bounds
+fn product<T: Mul + One>(n: T) -> T {
+    if n <= T::one() {
+        T::one()
+    } else {
+        n * product(n - T::one())
+    }
+}
