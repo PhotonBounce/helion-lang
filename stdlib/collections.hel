@@ -1,0 +1,681 @@
+module std::collections;
+
+import std::core;
+
+// =============================================================================
+// Collections Module
+// =============================================================================
+//
+// Data structures designed for Helion's unique features:
+//   - Dependent types: Vec<T, n> with compile-time known length
+//   - Refinement types: {v: Vec<T> | v.len > 0} for non-empty guarantees
+//   - Linear capabilities: iterators consume their collection
+//   - CRDT types: built-in distributed data structures
+//   - Borrowed-by-default: methods take &self, &mut self, or owned self
+//
+// All collections use explicit allocators for zero-cost abstractions.
+// The default allocator is the global heap.
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// Vec<T> — A dynamically growable array (heap-allocated)
+// ---------------------------------------------------------------------------
+//
+// Design rationale: The most common collection. Uses borrowed-by-default
+// for reads and explicit &mut for writes. Capacity is always >= len.
+//
+// Refinement invariant: len <= capacity
+//
+// Example:
+//   let mut v = Vec::new();
+//   v.push(1);
+//   v.push(2);
+//   let first: Int = v[0];  // Borrowed access
+//   let last: Option<Int> = v.pop();
+// ---------------------------------------------------------------------------
+pub struct Vec<T> {
+    // Pointer to heap-allocated buffer
+    data: *mut T,
+    // Number of elements currently stored
+    len: usize,
+    // Total allocated capacity (in elements)
+    capacity: usize,
+    // Type marker (0-multiplicity, erased at runtime)
+    _marker: PhantomData<T>,
+}
+
+// Refinement type alias: a non-empty vector
+type NonEmptyVec<T> = {v: Vec<T> | v.len > 0};
+
+impl<T> Vec<T> {
+    // Create an empty vector with default capacity
+    fn new() -> Vec<T> {
+        Vec {
+            data: alloc_raw(0),
+            len: 0,
+            capacity: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    // Create a vector with a specific initial capacity
+    fn with_capacity(cap: usize) -> Vec<T> {
+        Vec {
+            data: alloc_raw(cap * size_of::<T>()),
+            len: 0,
+            capacity: cap,
+            _marker: PhantomData,
+        }
+    }
+
+    // Number of elements (borrowed read — no ownership transfer)
+    fn len(&self) -> usize { self.len }
+
+    // True if the vector contains no elements
+    fn is_empty(&self) -> Bool { self.len == 0 }
+
+    // Current capacity before reallocation
+    fn capacity(&self) -> usize { self.capacity }
+
+    // Index access (borrowed by default — returns &T)
+    fn get(&self, index: usize) -> Option<&T> {
+        if index < self.len {
+            Some(unsafe { &*self.data.offset(index as isize) })
+        } else {
+            None
+        }
+    }
+
+    // Mutable index access (requires &mut self)
+    fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        if index < self.len {
+            Some(unsafe { &mut *self.data.offset(index as isize) })
+        } else {
+            None
+        }
+    }
+
+    // Add an element to the end (may reallocate)
+    fn push(&mut self, value: T) {
+        if self.len >= self.capacity {
+            self.grow();
+        }
+        unsafe {
+            self.data.offset(self.len as isize).write(value);
+        }
+        self.len = self.len + 1;
+    }
+
+    // Remove and return the last element
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            None
+        } else {
+            self.len = self.len - 1;
+            Some(unsafe { self.data.offset(self.len as isize).read() })
+        }
+    }
+
+    // Remove an element at a given index (shifts remaining elements)
+    fn remove(&mut self, index: usize) -> T {
+        assert(index < self.len, "index out of bounds");
+        let value = unsafe { self.data.offset(index as isize).read() };
+        // Shift elements left to fill the gap
+        let src = self.data.offset(index as isize + 1);
+        let dst = self.data.offset(index as isize);
+        let count = self.len - index - 1;
+        unsafe { ptr::copy(src, dst, count) };
+        self.len = self.len - 1;
+        value
+    }
+
+    // Swap remove: O(1) removal by swapping with last element
+    // (preserves order of remaining elements is NOT guaranteed)
+    fn swap_remove(&mut self, index: usize) -> T {
+        assert(index < self.len, "index out of bounds");
+        let last = self.len - 1;
+        self.swap(index, last);
+        self.pop().unwrap()
+    }
+
+    // Swap two elements in place
+    fn swap(&mut self, i: usize, j: usize) {
+        assert(i < self.len && j < self.len, "index out of bounds");
+        unsafe {
+            ptr::swap(self.data.offset(i as isize), self.data.offset(j as isize));
+        }
+    }
+
+    // Clear all elements, keeping capacity
+    fn clear(&mut self) {
+        // Drop each element
+        for i in 0..self.len {
+            unsafe { self.data.offset(i as isize).drop_in_place() };
+        }
+        self.len = 0;
+    }
+
+    // Return a borrowed slice of all elements
+    fn as_slice(&self) -> &[T] {
+        unsafe { slice::from_raw_parts(self.data, self.len) }
+    }
+
+    // Return a mutable slice of all elements
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        unsafe { slice::from_raw_parts_mut(self.data, self.len) }
+    }
+
+    // Reserve additional capacity
+    fn reserve(&mut self, additional: usize) {
+        let new_cap = self.len + additional;
+        if new_cap > self.capacity {
+            self.reallocate(new_cap);
+        }
+    }
+
+    // Shrink capacity to fit the current length
+    fn shrink_to_fit(&mut self) {
+        if self.len < self.capacity {
+            self.reallocate(self.len);
+        }
+    }
+
+    // Private: grow capacity by doubling (amortized O(1) push)
+    fn grow(&mut self) {
+        let new_cap = if self.capacity == 0 { 4 } else { self.capacity * 2 };
+        self.reallocate(new_cap);
+    }
+
+    // Private: reallocate to a new capacity
+    fn reallocate(&mut self, new_cap: usize) {
+        let new_data = alloc_raw(new_cap * size_of::<T>());
+        unsafe {
+            ptr::copy_nonoverlapping(self.data, new_data, self.len);
+            dealloc_raw(self.data, self.capacity * size_of::<T>());
+        }
+        self.data = new_data;
+        self.capacity = new_cap;
+    }
+}
+
+// Trait implementations for Vec<T>
+impl<T: Clone> Clone for Vec<T> {
+    fn clone(&self) -> Vec<T> {
+        let mut new_vec = Vec::with_capacity(self.capacity);
+        for i in 0..self.len {
+            unsafe {
+                new_vec.push((*self.data.offset(i as isize)).clone());
+            }
+        }
+        new_vec
+    }
+}
+
+impl<T> Drop for Vec<T> {
+    fn drop(self) {
+        self.clear();
+        unsafe { dealloc_raw(self.data, self.capacity * size_of::<T>()) };
+    }
+}
+
+// Show implementation for Vec<T: Show>
+impl<T: Show> Show for Vec<T> {
+    fn show(&self) -> String {
+        let mut result = "[".to_string();
+        for i in 0..self.len {
+            if i > 0 { result.push_str(", "); }
+            result.push_str(&self.get(i).unwrap().show());
+        }
+        result.push_str("]");
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Map<K, V> — A hash map based on open addressing with robin hood hashing
+// ---------------------------------------------------------------------------
+//
+// Design rationale: Hash maps are the most common associative structure.
+// Robin hood hashing provides good cache locality and low variance in
+// probe lengths. Keys must be Hash + Eq.
+//
+// Safety invariant: load factor is always <= 0.9 to prevent excessive probing
+//
+// Example:
+//   let mut map = Map::new();
+//   map.insert("key", 42);
+//   let val: Option<&Int> = map.get("key");
+// ---------------------------------------------------------------------------
+pub struct Map<K: Hash + Eq, V> {
+    // Buckets: each entry is either Empty, Tombstone, or Occupied(key, value)
+    buckets: Vec<Bucket<K, V>>,
+    // Number of occupied entries
+    len: usize,
+    // Number of tombstones (deleted entries)
+    tombstones: usize,
+}
+
+enum Bucket<K, V> {
+    Empty,
+    Tombstone,
+    Occupied(K, V),
+}
+
+impl<K: Hash + Eq, V> Map<K, V> {
+    fn new() -> Map<K, V> {
+        Map {
+            buckets: Vec::with_capacity(16),
+            len: 0,
+            tombstones: 0,
+        }
+    }
+
+    fn len(&self) -> usize { self.len }
+    fn is_empty(&self) -> Bool { self.len == 0 }
+
+    // Insert or update a key-value pair
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if self.should_grow() { self.grow(); }
+        // ... robin hood insertion logic ...
+        None  // Returns old value if key existed
+    }
+
+    // Get a reference to the value associated with a key
+    fn get(&self, key: K) -> Option<&V> {
+        let hash = key.hash();
+        let index = self.find_bucket(hash, key);
+        match self.buckets.get(index) {
+            Some(Bucket::Occupied(_, v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    // Get a mutable reference to the value
+    fn get_mut(&mut self, key: K) -> Option<&mut V> {
+        let hash = key.hash();
+        let index = self.find_bucket(hash, key);
+        match self.buckets.get_mut(index) {
+            Some(Bucket::Occupied(_, ref mut v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    // Remove a key and return its value
+    fn remove(&mut self, key: K) -> Option<V> {
+        let hash = key.hash();
+        let index = self.find_bucket(hash, key);
+        match self.buckets.get_mut(index) {
+            Some(Bucket::Occupied(k, v)) => {
+                if k == key {
+                    // Replace with tombstone
+                    let old = Bucket::Tombstone;
+                    // swap and return... (simplified)
+                    self.len = self.len - 1;
+                    self.tombstones = self.tombstones + 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    // Contains key check
+    fn contains(&self, key: K) -> Bool { self.get(key).is_some() }
+
+    // Iterate over key-value pairs (borrowed)
+    fn iter(&self) -> MapIter<K, V> { MapIter::new(&self.buckets) }
+
+    // Keys as a Vec
+    fn keys(&self) -> Vec<K> { /* ... */ }
+
+    // Values as a Vec
+    fn values(&self) -> Vec<V> { /* ... */ }
+
+    fn should_grow(&self) -> Bool {
+        self.len + self.tombstones > (self.buckets.len() * 9) / 10
+    }
+
+    fn grow(&mut self) { /* Rehash into larger table */ }
+    fn find_bucket(&self, hash: u64, key: K) -> usize { /* Probe sequence */ 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Set<T> — A hash set based on Map<T, ()>
+// ---------------------------------------------------------------------------
+pub struct Set<T: Hash + Eq> {
+    inner: Map<T, ()>,
+}
+
+impl<T: Hash + Eq> Set<T> {
+    fn new() -> Set<T> { Set { inner: Map::new() } }
+    fn len(&self) -> usize { self.inner.len() }
+    fn is_empty(&self) -> Bool { self.inner.is_empty() }
+    fn insert(&mut self, value: T) -> Bool { self.inner.insert(value, ()).is_some() }
+    fn contains(&self, value: T) -> Bool { self.inner.contains(value) }
+    fn remove(&mut self, value: T) -> Bool { self.inner.remove(value).is_some() }
+
+    // Set operations
+    fn union(&self, other: &Set<T>) -> Set<T> { /* ... */ }
+    fn intersection(&self, other: &Set<T>) -> Set<T> { /* ... */ }
+    fn difference(&self, other: &Set<T>) -> Set<T> { /* ... */ }
+}
+
+// ---------------------------------------------------------------------------
+// Queue<T> — A FIFO queue backed by a Vec (ring buffer)
+// ---------------------------------------------------------------------------
+pub struct Queue<T> {
+    buffer: Vec<T>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<T> Queue<T> {
+    fn new() -> Queue<T> {
+        Queue { buffer: Vec::new(), head: 0, tail: 0, len: 0 }
+    }
+
+    fn enqueue(&mut self, value: T) {
+        if self.len == self.buffer.capacity() { self.grow(); }
+        // ... ring buffer logic ...
+    }
+
+    fn dequeue(&mut self) -> Option<T> {
+        if self.len == 0 { None }
+        else { /* ... */ None }
+    }
+
+    fn peek(&self) -> Option<&T> { /* ... */ None }
+    fn len(&self) -> usize { self.len }
+    fn is_empty(&self) -> Bool { self.len == 0 }
+    fn grow(&mut self) { /* ... */ }
+}
+
+// ---------------------------------------------------------------------------
+// Deque<T> — A double-ended queue
+// ---------------------------------------------------------------------------
+pub struct Deque<T> {
+    // Two Vecs: one for front, one for back. Amortized O(1) at both ends.
+    front: Vec<T>,
+    back: Vec<T>,
+}
+
+impl<T> Deque<T> {
+    fn new() -> Deque<T> { Deque { front: Vec::new(), back: Vec::new() } }
+    fn push_front(&mut self, value: T) { self.front.push(value); }
+    fn push_back(&mut self, value: T) { self.back.push(value); }
+    fn pop_front(&mut self) -> Option<T> {
+        if self.front.is_empty() { self.back.swap_remove(0) }  // rebalance
+        else { self.front.pop() }
+    }
+    fn pop_back(&mut self) -> Option<T> {
+        if self.back.is_empty() { self.front.swap_remove(0) }
+        else { self.back.pop() }
+    }
+    fn front(&self) -> Option<&T> { self.front.last() }
+    fn back(&self) -> Option<&T> { self.back.last() }
+    fn len(&self) -> usize { self.front.len() + self.back.len() }
+    fn is_empty(&self) -> Bool { self.len() == 0 }
+}
+
+// ---------------------------------------------------------------------------
+// CRDT Types — Distributed data structures with automatic convergence
+// ---------------------------------------------------------------------------
+//
+// CRDTs (Conflict-free Replicated Data Types) are designed for Helion's
+// distributed-by-design philosophy. They merge correctly without coordination.
+// All CRDT types implement the Merge trait.
+//
+// ---------------------------------------------------------------------------
+
+// Merge trait: all CRDTs must implement merge
+pub trait Merge {
+    fn merge(&self, other: &Self) -> Self;
+}
+
+// GCounter<T> — Grow-only counter CRDT
+// Each replica maintains a map of replica_id -> count.
+// Merge takes the max of each replica's count.
+// The value is the sum of all replica counts.
+pub struct GCounter<T> {
+    // Map from replica identifier to that replica's increment count
+    counts: Map<String, T>,
+}
+
+impl<T: Ord + Add + Zero> GCounter<T> {
+    fn new() -> GCounter<T> { GCounter { counts: Map::new() } }
+
+    // Increment this replica's counter
+    fn increment(&mut self, replica_id: String, amount: T) {
+        let current = self.counts.get(replica_id).unwrap_or(&T::zero()).clone();
+        self.counts.insert(replica_id, current + amount);
+    }
+
+    // Read the total value (sum of all replica counts)
+    fn value(&self) -> T {
+        let mut sum = T::zero();
+        for (_, count) in self.counts.iter() {
+            sum = sum + *count;
+        }
+        sum
+    }
+}
+
+impl<T: Clone> Merge for GCounter<T> {
+    fn merge(&self, other: &GCounter<T>) -> GCounter<T> {
+        let mut merged = self.clone();
+        for (replica_id, count) in other.counts.iter() {
+            let current = merged.counts.get(replica_id.clone()).unwrap_or(count);
+            let max_count = if current > count { current } else { count };
+            merged.counts.insert(replica_id.clone(), max_count.clone());
+        }
+        merged
+    }
+}
+
+// PNCounter<T> — Increment/decrement counter CRDT
+// Composed of two GCounters: one for increments, one for decrements.
+// Value = inc.value() - dec.value()
+pub struct PNCounter<T> {
+    inc: GCounter<T>,
+    dec: GCounter<T>,
+}
+
+impl<T: Ord + Add + Sub + Zero> PNCounter<T> {
+    fn new() -> PNCounter<T> { PNCounter { inc: GCounter::new(), dec: GCounter::new() } }
+    fn increment(&mut self, replica_id: String, amount: T) { self.inc.increment(replica_id, amount); }
+    fn decrement(&mut self, replica_id: String, amount: T) { self.dec.increment(replica_id, amount); }
+    fn value(&self) -> T { self.inc.value() - self.dec.value() }
+}
+
+impl<T: Clone> Merge for PNCounter<T> {
+    fn merge(&self, other: &PNCounter<T>) -> PNCounter<T> {
+        PNCounter {
+            inc: self.inc.merge(&other.inc),
+            dec: self.dec.merge(&other.dec),
+        }
+    }
+}
+
+// ORSet<T> — Observed-Remove Set CRDT
+// Each element has a unique tag. Add adds a new tag; remove marks all
+// current tags as "observed" and removes them. Merge preserves elements
+// whose tags have not been observed by all replicas.
+pub struct ORSet<T: Hash + Eq> {
+    // Map from element to set of active tags
+    elements: Map<T, Set<Uuid>>,
+    // Set of all observed (removed) tags
+    observed: Set<Uuid>,
+}
+
+impl<T: Hash + Eq + Clone> ORSet<T> {
+    fn new() -> ORSet<T> { ORSet { elements: Map::new(), observed: Set::new() } }
+
+    // Add an element with a fresh tag
+    fn add(&mut self, element: T, tag: Uuid) {
+        let mut tags = self.elements.get(element.clone()).cloned().unwrap_or(Set::new());
+        tags.insert(tag);
+        self.elements.insert(element, tags);
+    }
+
+    // Remove all current tags for an element
+    fn remove(&mut self, element: T) {
+        if let Some(tags) = self.elements.get(element.clone()) {
+            for tag in tags.iter() {
+                self.observed.insert(tag.clone());
+            }
+            self.elements.remove(element);
+        }
+    }
+
+    // Check if element is present (has at least one non-observed tag)
+    fn contains(&self, element: T) -> Bool {
+        self.elements.contains(element)
+    }
+
+    // All elements as a Set
+    fn elements(&self) -> Set<T> {
+        let mut result = Set::new();
+        for (elem, _) in self.elements.iter() {
+            result.insert(elem.clone());
+        }
+        result
+    }
+}
+
+impl<T: Hash + Eq + Clone> Merge for ORSet<T> {
+    fn merge(&self, other: &ORSet<T>) -> ORSet<T> {
+        let mut merged = ORSet::new();
+        // Union of observed tags
+        merged.observed = self.observed.union(&other.observed);
+        // For each element, keep tags that are NOT in the observed set
+        for (elem, tags) in self.elements.iter() {
+            let other_tags = other.elements.get(elem.clone()).cloned().unwrap_or(Set::new());
+            let all_tags = tags.union(&other_tags);
+            let active_tags = all_tags.difference(&merged.observed);
+            if !active_tags.is_empty() {
+                merged.elements.insert(elem.clone(), active_tags);
+            }
+        }
+        merged
+    }
+}
+
+// LWWRegister<T> — Last-Write-Wins Register CRDT
+// Each write includes a timestamp. Merge keeps the value with the highest timestamp.
+// If timestamps are equal, a deterministic tie-breaker (e.g., replica ID) is used.
+pub struct LWWRegister<T> {
+    value: T,
+    timestamp: u64,
+    replica_id: String,
+}
+
+impl<T: Clone> LWWRegister<T> {
+    fn new(value: T, replica_id: String) -> LWWRegister<T> {
+        LWWRegister { value, timestamp: 0, replica_id }
+    }
+
+    // Write a new value, incrementing the timestamp
+    fn write(&mut self, value: T) {
+        self.value = value;
+        self.timestamp = self.timestamp + 1;
+    }
+
+    // Read the current value
+    fn read(&self) -> T { self.value.clone() }
+}
+
+impl<T: Clone> Merge for LWWRegister<T> {
+    fn merge(&self, other: &LWWRegister<T>) -> LWWRegister<T> {
+        if self.timestamp > other.timestamp {
+            self.clone()
+        } else if other.timestamp > self.timestamp {
+            other.clone()
+        } else {
+            // Tie-break by replica_id lexicographic order
+            if self.replica_id >= other.replica_id { self.clone() } else { other.clone() }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iterators
+// ---------------------------------------------------------------------------
+
+// Vec iterator (linear — consumes the Vec)
+pub struct VecIter<T> {
+    vec: Vec<T>,
+    index: usize,
+}
+
+impl<T> Iterator for VecIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.index < self.vec.len() {
+            let value = self.vec.get(self.index).cloned();
+            self.index = self.index + 1;
+            value
+        } else {
+            None
+        }
+    }
+}
+
+// Map iterator (borrowed — does not consume the map)
+pub struct MapIter<K, V> {
+    buckets: &Vec<Bucket<K, V>>,
+    index: usize,
+}
+
+impl<K, V> MapIter<K, V> {
+    fn new(buckets: &Vec<Bucket<K, V>>) -> MapIter<K, V> {
+        MapIter { buckets, index: 0 }
+    }
+}
+
+impl<K, V> Iterator for MapIter<K, V> {
+    type Item = (&K, &V);
+    fn next(&mut self) -> Option<(&K, &V)> {
+        while self.index < self.buckets.len() {
+            match self.buckets.get(self.index) {
+                Some(Bucket::Occupied(k, v)) => {
+                    self.index = self.index + 1;
+                    return Some((k, v));
+                }
+                _ => { self.index = self.index + 1; }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper traits for CRDTs
+// ---------------------------------------------------------------------------
+
+pub trait Zero { fn zero() -> Self; }
+impl Zero for Int { fn zero() -> Int { 0 } }
+impl Zero for UInt { fn zero() -> UInt { 0 } }
+impl Zero for f32 { fn zero() -> f32 { 0.0 } }
+impl Zero for f64 { fn zero() -> f64 { 0.0 } }
+
+// ---------------------------------------------------------------------------
+// Unsafe / intrinsic helpers (compiler-provided)
+// ---------------------------------------------------------------------------
+unsafe fn alloc_raw(size: usize) -> *mut u8;
+unsafe fn dealloc_raw(ptr: *mut u8, size: usize);
+unsafe fn size_of<T>() -> usize;
+
+// ---------------------------------------------------------------------------
+// Additional trait bounds for Map/Set
+// ---------------------------------------------------------------------------
+
+impl<K: Hash + Eq + Clone, V: Clone> Clone for Map<K, V> {
+    fn clone(&self) -> Map<K, V> { /* deep clone */ }
+}
+
+impl<T: Hash + Eq + Clone> Clone for Set<T> {
+    fn clone(&self) -> Set<T> { Set { inner: self.inner.clone() } }
+}

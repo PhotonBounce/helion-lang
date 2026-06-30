@@ -1,0 +1,490 @@
+module std::net;
+
+import std::core;
+import std::collections;
+import std::io;
+
+// =============================================================================
+// Networking Module
+// =============================================================================
+//
+// Networking in Helion is built on the actor model and algebraic effects.
+// All network operations declare the `Net` effect. The module provides:
+//   - Low-level TCP primitives (TcpListener, TcpStream)
+//   - UDP sockets (UdpSocket)
+//   - High-level HTTP client/server
+//   - Actor-based networking for distributed computing
+//
+// Connection handles are linear resources (1-multiplicity) — they must be
+// closed exactly once. This prevents resource leaks and use-after-close bugs.
+//
+// Example:
+//   fn echo_server(addr: &str) -> Result<(), NetError> requires Net + IO {
+//       let listener = TcpListener::bind(addr)?;
+//       loop {
+//           let (stream, peer_addr) = listener.accept()?;
+//           spawn handle_connection(stream, peer_addr);
+//       }
+//   }
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// Network Error Types
+// ---------------------------------------------------------------------------
+
+pub enum NetError {
+    ConnectionRefused(String),
+    ConnectionReset(String),
+    ConnectionAborted(String),
+    NotConnected(String),
+    AddrInUse(String),
+    AddrNotAvailable(String),
+    TimedOut(String),
+    InvalidInput(String),
+    HostUnreachable(String),
+    Other(String),
+}
+
+impl Show for NetError {
+    fn show(&self) -> String {
+        match self {
+            ConnectionRefused(addr) => "ConnectionRefused: {addr}",
+            ConnectionReset(addr) => "ConnectionReset: {addr}",
+            ConnectionAborted(addr) => "ConnectionAborted: {addr}",
+            NotConnected(addr) => "NotConnected: {addr}",
+            AddrInUse(addr) => "AddrInUse: {addr}",
+            AddrNotAvailable(addr) => "AddrNotAvailable: {addr}",
+            TimedOut(addr) => "TimedOut: {addr}",
+            InvalidInput(m) => "InvalidInput: {m}",
+            HostUnreachable(addr) => "HostUnreachable: {addr}",
+            Other(m) => "Other: {m}",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SocketAddr — IP address + port
+// ---------------------------------------------------------------------------
+
+pub struct SocketAddr {
+    ip: IpAddr,
+    port: u16,
+}
+
+pub enum IpAddr {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+}
+
+pub struct Ipv4Addr {
+    octets: [u8; 4],
+}
+
+pub struct Ipv6Addr {
+    octets: [u16; 8],
+}
+
+impl SocketAddr {
+    // Parse an address string like "127.0.0.1:8080" or "[::1]:8080"
+    fn parse(s: &str) -> Result<SocketAddr, NetError> {
+        parse_socket_addr_raw(s)
+    }
+
+    fn ip(&self) -> IpAddr { self.ip }
+    fn port(&self) -> u16 { self.port }
+}
+
+impl Show for SocketAddr {
+    fn show(&self) -> String {
+        match self.ip {
+            V4(ip) => "{ip.show()}:{self.port}",
+            V6(ip) => "[{ip.show()}]:{self.port}",
+        }
+    }
+}
+
+impl Show for Ipv4Addr {
+    fn show(&self) -> String {
+        "{self.octets[0]}.{self.octets[1]}.{self.octets[2]}.{self.octets[3]}"
+    }
+}
+
+impl Show for Ipv6Addr {
+    fn show(&self) -> String {
+        // Simplified: just print all groups in hex
+        "{self.octets[0]:x}:{self.octets[1]:x}:..."
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TcpListener — Accept incoming TCP connections
+// ---------------------------------------------------------------------------
+//
+// A TcpListener is a linear resource. It binds to an address and listens
+// for incoming connections. Each accepted connection produces a TcpStream.
+//
+// Safety invariant: The underlying socket is valid between bind() and close().
+// ---------------------------------------------------------------------------
+
+pub struct TcpListener {
+    socket: RawSocket,
+    local_addr: SocketAddr,
+}
+
+impl TcpListener {
+    // Bind to an address. The address string is parsed automatically.
+    fn bind(addr: &str) -> Result<TcpListener, NetError> requires Net + IO {
+        let socket_addr = SocketAddr::parse(addr)?;
+        bind_tcp_raw(socket_addr)
+    }
+
+    // Accept an incoming connection. Blocks until a connection is available.
+    fn accept(&self) -> Result<(TcpStream, SocketAddr), NetError> requires Net + IO {
+        accept_tcp_raw(self.socket)
+    }
+
+    // Set non-blocking mode
+    fn set_nonblocking(&mut self, nonblocking: Bool) -> Result<(), NetError> requires Net + IO {
+        set_nonblocking_raw(self.socket, nonblocking)
+    }
+
+    // Close the listener. Consumes self (linear).
+    fn close(self) -> Result<(), NetError> requires Net + IO {
+        close_socket_raw(self.socket)
+    }
+
+    // Local address this listener is bound to
+    fn local_addr(&self) -> SocketAddr { self.local_addr }
+}
+
+impl Drop for TcpListener {
+    fn drop(self) { close_socket_raw(self.socket); }
+}
+
+// ---------------------------------------------------------------------------
+// TcpStream — A TCP connection stream
+// ---------------------------------------------------------------------------
+//
+// TcpStream implements both Reader and Writer, allowing it to be used
+// with the standard I/O traits. The connection is a linear resource —
+// it must be shut down exactly once.
+//
+// Example:
+//   fn fetch_page(host: &str, port: u16) -> Result<String, NetError> requires Net + IO {
+//       let stream = TcpStream::connect("{host}:{port}")?;
+//       let request = "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n";
+//       stream.write_all(request.as_bytes())?;
+//       let mut response = String::new();
+//       stream.read_to_string(&mut response)?;
+//       stream.shutdown(Shutdown::Both)?;
+//       Ok(response)
+//   }
+// ---------------------------------------------------------------------------
+
+pub struct TcpStream {
+    socket: RawSocket,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+}
+
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+impl TcpStream {
+    // Connect to a remote address
+    fn connect(addr: &str) -> Result<TcpStream, NetError> requires Net + IO {
+        let socket_addr = SocketAddr::parse(addr)?;
+        connect_tcp_raw(socket_addr)
+    }
+
+    // Connect to a parsed SocketAddr
+    fn connect_addr(addr: SocketAddr) -> Result<TcpStream, NetError> requires Net + IO {
+        connect_tcp_raw(addr)
+    }
+
+    // Set read/write timeout
+    fn set_read_timeout(&mut self, dur: Duration) -> Result<(), NetError> requires Net + IO {
+        set_read_timeout_raw(self.socket, dur)
+    }
+
+    fn set_write_timeout(&mut self, dur: Duration) -> Result<(), NetError> requires Net + IO {
+        set_write_timeout_raw(self.socket, dur)
+    }
+
+    // Set non-blocking mode
+    fn set_nonblocking(&mut self, nonblocking: Bool) -> Result<(), NetError> requires Net + IO {
+        set_nonblocking_raw(self.socket, nonblocking)
+    }
+
+    // Get the peer (remote) address
+    fn peer_addr(&self) -> SocketAddr { self.peer_addr }
+
+    // Get the local address
+    fn local_addr(&self) -> SocketAddr { self.local_addr }
+
+    // Shut down the connection. Consumes self (linear).
+    fn shutdown(self, how: Shutdown) -> Result<(), NetError> requires Net + IO {
+        shutdown_socket_raw(self.socket, how)
+    }
+
+    // Close the stream. Consumes self (linear).
+    fn close(self) -> Result<(), NetError> requires Net + IO {
+        close_socket_raw(self.socket)
+    }
+}
+
+// TcpStream implements Reader and Writer
+impl Reader for TcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IOError> requires IO {
+        read_socket_raw(self.socket, buf).map_err(|e| IOError::Other(e.show()))
+    }
+}
+
+impl Writer for TcpStream {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IOError> requires IO {
+        write_socket_raw(self.socket, buf).map_err(|e| IOError::Other(e.show()))
+    }
+
+    fn flush(&mut self) -> Result<(), IOError> requires IO {
+        flush_socket_raw(self.socket).map_err(|e| IOError::Other(e.show()))
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(self) { close_socket_raw(self.socket); }
+}
+
+// ---------------------------------------------------------------------------
+// UdpSocket — UDP datagram socket
+// ---------------------------------------------------------------------------
+
+pub struct UdpSocket {
+    socket: RawSocket,
+    local_addr: SocketAddr,
+}
+
+impl UdpSocket {
+    // Bind to a local address
+    fn bind(addr: &str) -> Result<UdpSocket, NetError> requires Net + IO {
+        let socket_addr = SocketAddr::parse(addr)?;
+        bind_udp_raw(socket_addr)
+    }
+
+    // Send a datagram to a specific address
+    fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, NetError> requires Net + IO {
+        send_to_udp_raw(self.socket, buf, addr)
+    }
+
+    // Receive a datagram, returning the number of bytes and sender address
+    fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), NetError> requires Net + IO {
+        recv_from_udp_raw(self.socket, buf)
+    }
+
+    // Set broadcast mode
+    fn set_broadcast(&mut self, broadcast: Bool) -> Result<(), NetError> requires Net + IO {
+        set_broadcast_raw(self.socket, broadcast)
+    }
+
+    // Close the socket. Consumes self.
+    fn close(self) -> Result<(), NetError> requires Net + IO {
+        close_socket_raw(self.socket)
+    }
+}
+
+impl Drop for UdpSocket {
+    fn drop(self) { close_socket_raw(self.socket); }
+}
+
+// ---------------------------------------------------------------------------
+// HttpClient — High-level HTTP client
+// ---------------------------------------------------------------------------
+//
+// Built on top of TcpStream. Supports HTTP/1.1 and HTTP/2 (future).
+// Uses connection pooling and automatic redirects.
+//
+// Example:
+//   let client = HttpClient::new();
+//   let resp = client.get("https://api.example.com/data")?;
+//   let body = resp.body_as_string()?;
+// ---------------------------------------------------------------------------
+
+pub struct HttpClient {
+    // Connection pool: domain -> pooled TcpStream
+    pool: Map<String, Vec<TcpStream>>,
+    // Default timeout for requests
+    timeout: Duration,
+    // Follow redirects automatically
+    follow_redirects: Bool,
+    // Maximum number of redirects
+    max_redirects: usize,
+}
+
+pub struct HttpRequest {
+    method: HttpMethod,
+    url: String,
+    headers: Map<String, String>,
+    body: Option<Vec<u8>>,
+}
+
+pub struct HttpResponse {
+    status: HttpStatusCode,
+    headers: Map<String, String>,
+    body: Vec<u8>,
+}
+
+pub enum HttpMethod {
+    GET,
+    POST,
+    PUT,
+    DELETE,
+    HEAD,
+    OPTIONS,
+    PATCH,
+}
+
+pub struct HttpStatusCode {
+    code: u16,
+}
+
+pub struct Duration {
+    seconds: u64,
+    nanos: u32,
+}
+
+impl HttpClient {
+    // Create a new HTTP client with default settings
+    fn new() -> HttpClient {
+        HttpClient {
+            pool: Map::new(),
+            timeout: Duration { seconds: 30, nanos: 0 },
+            follow_redirects: true,
+            max_redirects: 10,
+        }
+    }
+
+    // Configure timeout
+    fn with_timeout(mut self, dur: Duration) -> HttpClient {
+        self.timeout = dur;
+        self
+    }
+
+    // Perform a GET request
+    fn get(&self, url: &str) -> Result<HttpResponse, NetError> requires Net + IO {
+        self.request(HttpRequest {
+            method: HttpMethod::GET,
+            url: url.to_string(),
+            headers: Map::new(),
+            body: None,
+        })
+    }
+
+    // Perform a POST request with a body
+    fn post(&self, url: &str, body: &[u8]) -> Result<HttpResponse, NetError> requires Net + IO {
+        let mut headers = Map::new();
+        headers.insert("Content-Length".to_string(), body.len().to_string());
+        self.request(HttpRequest {
+            method: HttpMethod::POST,
+            url: url.to_string(),
+            headers,
+            body: Some(body.to_vec()),
+        })
+    }
+
+    // Generic request method
+    fn request(&self, req: HttpRequest) -> Result<HttpResponse, NetError> requires Net + IO {
+        // Parse URL, connect, send HTTP request, read response
+        // (Implementation uses TcpStream internally)
+        http_request_raw(req)
+    }
+}
+
+impl HttpResponse {
+    // True if status code is in the 2xx range
+    fn is_success(&self) -> Bool { self.status.code >= 200 && self.status.code < 300 }
+
+    // True if status code is in the 4xx range
+    fn is_client_error(&self) -> Bool { self.status.code >= 400 && self.status.code < 500 }
+
+    // True if status code is in the 5xx range
+    fn is_server_error(&self) -> Bool { self.status.code >= 500 && self.status.code < 600 }
+
+    // Convert body to a String (validates UTF-8)
+    fn body_as_string(&self) -> Result<String, NetError> {
+        match String::from_utf8(self.body.clone()) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(NetError::InvalidInput("response body is not valid UTF-8".to_string())),
+        }
+    }
+
+    // Get a header value by name
+    fn header(&self, name: &str) -> Option<&String> {
+        self.headers.get(name.to_string())
+    }
+}
+
+impl Show for HttpStatusCode {
+    fn show(&self) -> String {
+        "{self.code}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actor-based Networking
+// ---------------------------------------------------------------------------
+//
+// Helion's actor model extends to networking. An actor can be spawned on
+// a remote node, and messaging is location-transparent.
+//
+// The `listen` function creates an actor that accepts connections and
+// dispatches them to handler actors.
+//
+// Example:
+//   actor ConnectionHandler {
+//       handle process_request(req: HttpRequest) -> HttpResponse { ... }
+//   }
+//
+//   fn main() {
+//       let listener = listen("0.0.0.0:8080");
+//       spawn ConnectionHandler on listener;
+//   }
+// ---------------------------------------------------------------------------
+
+// Listen for incoming connections on an address, returning an actor handle
+fn listen(addr: &str) -> Actor<Connection> -> Result<(), NetError> requires Net + IO {
+    let listener = TcpListener::bind(addr)?;
+    // Spawn an actor that accepts connections in a loop
+    // (Actor spawning is handled by the concurrency runtime)
+    Ok(())
+}
+
+pub struct Connection {
+    stream: TcpStream,
+    addr: SocketAddr,
+}
+
+// ---------------------------------------------------------------------------
+// Raw OS intrinsics (compiler-provided, unsafe)
+// ---------------------------------------------------------------------------
+
+type RawSocket = i32;
+
+unsafe fn bind_tcp_raw(addr: SocketAddr) -> Result<TcpListener, NetError>;
+unsafe fn accept_tcp_raw(socket: RawSocket) -> Result<(TcpStream, SocketAddr), NetError>;
+unsafe fn connect_tcp_raw(addr: SocketAddr) -> Result<TcpStream, NetError>;
+unsafe fn bind_udp_raw(addr: SocketAddr) -> Result<UdpSocket, NetError>;
+unsafe fn send_to_udp_raw(socket: RawSocket, buf: &[u8], addr: SocketAddr) -> Result<usize, NetError>;
+unsafe fn recv_from_udp_raw(socket: RawSocket, buf: &mut [u8]) -> Result<(usize, SocketAddr), NetError>;
+unsafe fn close_socket_raw(socket: RawSocket) -> Result<(), NetError>;
+unsafe fn shutdown_socket_raw(socket: RawSocket, how: Shutdown) -> Result<(), NetError>;
+unsafe fn read_socket_raw(socket: RawSocket, buf: &mut [u8]) -> Result<usize, NetError>;
+unsafe fn write_socket_raw(socket: RawSocket, buf: &[u8]) -> Result<usize, NetError>;
+unsafe fn flush_socket_raw(socket: RawSocket) -> Result<(), NetError>;
+unsafe fn set_nonblocking_raw(socket: RawSocket, nonblocking: Bool) -> Result<(), NetError>;
+unsafe fn set_read_timeout_raw(socket: RawSocket, dur: Duration) -> Result<(), NetError>;
+unsafe fn set_write_timeout_raw(socket: RawSocket, dur: Duration) -> Result<(), NetError>;
+unsafe fn set_broadcast_raw(socket: RawSocket, broadcast: Bool) -> Result<(), NetError>;
+unsafe fn parse_socket_addr_raw(s: &str) -> Result<SocketAddr, NetError>;
+unsafe fn http_request_raw(req: HttpRequest) -> Result<HttpResponse, NetError>;

@@ -1,0 +1,490 @@
+module std::io;
+
+import std::core;
+import std::collections;
+
+// =============================================================================
+// I/O Module
+// =============================================================================
+//
+// Input/Output operations in Helion are built on the effect system and
+// linear capabilities. All I/O operations declare their effects explicitly.
+// This enables:
+//   - Mocking I/O in tests via effect handlers
+//   - Tracking I/O operations for auditing and security
+//   - Preventing accidental I/O in pure functions
+//
+// Resource handles (File, Stdin, Stdout) are linear (1-multiplicity) —
+// they must be used exactly once and are consumed by operations that close them.
+//
+// The `IO` effect is the primary effect for console and file I/O.
+// The `FS` effect is for file system operations (create, delete, stat).
+//
+// Example:
+//   fn read_config(path: &str) -> Result<String, IOError> requires IO + FS {
+//       let file = File::open(path)?;
+//       let mut buf = String::new();
+//       file.read_to_string(&mut buf)?;
+//       Ok(buf)
+//   }
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// I/O Error Types
+// ---------------------------------------------------------------------------
+
+// IOError: The primary error type for I/O operations
+pub enum IOError {
+    NotFound(String),        // File or path not found
+    PermissionDenied(String), // Insufficient permissions
+    AlreadyExists(String),   // File already exists
+    InvalidInput(String),    // Invalid parameter
+    UnexpectedEOF,           // End of file reached unexpectedly
+    WriteZero,               // Write returned 0 bytes
+    Other(String),           // Other I/O error
+}
+
+impl Show for IOError {
+    fn show(&self) -> String {
+        match self {
+            NotFound(p) => "NotFound: {p}",
+            PermissionDenied(p) => "PermissionDenied: {p}",
+            AlreadyExists(p) => "AlreadyExists: {p}",
+            InvalidInput(m) => "InvalidInput: {m}",
+            UnexpectedEOF => "UnexpectedEOF",
+            WriteZero => "WriteZero",
+            Other(m) => "Other: {m}",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core I/O Traits
+// ---------------------------------------------------------------------------
+
+// Reader: Types that can read bytes into a buffer
+//
+// Design: `read` returns the number of bytes read. If 0, the stream is exhausted.
+// The `read` method is a minimal primitive; all other methods are default-implemented
+// in terms of `read`.
+pub trait Reader {
+    // Read up to buf.len() bytes into buf. Returns the number of bytes read.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IOError> requires IO;
+
+    // Read all bytes until EOF, appending to buf
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IOError> requires IO {
+        let mut total = 0;
+        loop {
+            let mut chunk = [0u8; 1024];
+            match self.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[0..n]);
+                    total = total + n;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total)
+    }
+
+    // Read all bytes into a String (validates UTF-8)
+    fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IOError> requires IO {
+        let mut bytes = Vec::new();
+        let n = self.read_to_end(&mut bytes)?;
+        match string_from_utf8_raw(bytes) {
+            Ok(s) => { *buf = s; Ok(n) }
+            Err(e) => Err(IOError::InvalidInput("invalid UTF-8".to_string()))
+        }
+    }
+
+    // Read exactly buf.len() bytes, returning an error if fewer are available
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), IOError> requires IO {
+        let mut pos = 0;
+        while pos < buf.len() {
+            match self.read(&mut buf[pos..]) {
+                Ok(0) => return Err(IOError::UnexpectedEOF),
+                Ok(n) => pos = pos + n,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+// Writer: Types that can write bytes from a buffer
+//
+// Design: `write` may not write all bytes in one call. Use `write_all` for
+// guaranteed complete writes. `flush` ensures all buffered data is sent.
+pub trait Writer {
+    // Write bytes from buf. Returns the number of bytes written.
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IOError> requires IO;
+
+    // Flush any buffered data to the underlying resource
+    fn flush(&mut self) -> Result<(), IOError> requires IO;
+
+    // Write all bytes, looping until complete
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IOError> requires IO {
+        let mut pos = 0;
+        while pos < buf.len() {
+            match self.write(&buf[pos..]) {
+                Ok(0) => return Err(IOError::WriteZero),
+                Ok(n) => pos = pos + n,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    // Write a formatted string
+    fn write_fmt(&mut self, fmt: &str) -> Result<(), IOError> requires IO {
+        self.write_all(fmt.as_bytes())
+    }
+}
+
+// Seek: Types that support random access
+pub trait Seek {
+    // Seek to an offset from the given position
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64, IOError> requires IO;
+}
+
+pub enum SeekFrom {
+    Start(u64),
+    End(i64),
+    Current(i64),
+}
+
+// ---------------------------------------------------------------------------
+// File — A file handle with linear capability semantics
+// ---------------------------------------------------------------------------
+//
+// A File is a linear resource: it must be closed exactly once. The compiler
+// enforces this via the type system. Opening a file produces a File and a
+// capability; closing consumes both.
+//
+// Safety invariant: The underlying OS file descriptor is valid and open
+// between open() and close().
+//
+// Example:
+//   fn process_file(path: &str) -> Result<String, IOError> requires IO + FS {
+//       let mut file = File::open(path)?;
+//       let mut content = String::new();
+//       file.read_to_string(&mut content)?;
+//       file.close();  // Must be called — compiler enforces
+//       Ok(content)
+//   }
+// ---------------------------------------------------------------------------
+
+pub struct File {
+    fd: RawFd,  // Raw file descriptor (platform-specific)
+    path: String,
+    mode: FileMode,
+}
+
+// FileMode: Tracks whether the file is open for reading, writing, or both
+enum FileMode {
+    Read,
+    Write,
+    Append,
+    ReadWrite,
+}
+
+impl File {
+    // Open a file for reading. Requires FS + IO effects.
+    fn open(path: &str) -> Result<File, IOError> requires IO + FS {
+        open_file_raw(path, FileMode::Read)
+    }
+
+    // Create a new file for writing (truncates if exists)
+    fn create(path: &str) -> Result<File, IOError> requires IO + FS {
+        create_file_raw(path, FileMode::Write)
+    }
+
+    // Open for appending
+    fn append(path: &str) -> Result<File, IOError> requires IO + FS {
+        open_file_raw(path, FileMode::Append)
+    }
+
+    // Open with explicit read-write mode
+    fn open_read_write(path: &str) -> Result<File, IOError> requires IO + FS {
+        open_file_raw(path, FileMode::ReadWrite)
+    }
+
+    // Get file metadata
+    fn metadata(&self) -> Result<Metadata, IOError> requires IO + FS {
+        file_metadata_raw(self.fd)
+    }
+
+    // Set the file length (may truncate or extend)
+    fn set_len(&mut self, size: u64) -> Result<(), IOError> requires IO + FS {
+        truncate_file_raw(self.fd, size)
+    }
+
+    // Close the file. Consumes self (linear). Must be called exactly once.
+    fn close(self) -> Result<(), IOError> requires IO {
+        close_file_raw(self.fd)
+    }
+
+    // Synchronize all writes to the underlying storage
+    fn sync_all(&self) -> Result<(), IOError> requires IO {
+        sync_file_raw(self.fd)
+    }
+
+    // Try to clone the file handle (OS-level dup)
+    fn try_clone(&self) -> Result<File, IOError> requires IO + FS {
+        dup_file_raw(self.fd).map(|fd| File {
+            fd,
+            path: self.path.clone(),
+            mode: self.mode,
+        })
+    }
+}
+
+// Implement Reader and Writer for File
+impl Reader for File {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IOError> requires IO {
+        read_fd_raw(self.fd, buf)
+    }
+}
+
+impl Writer for File {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IOError> requires IO {
+        write_fd_raw(self.fd, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), IOError> requires IO {
+        flush_fd_raw(self.fd)
+    }
+}
+
+impl Seek for File {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64, IOError> requires IO {
+        seek_fd_raw(self.fd, pos)
+    }
+}
+
+impl Drop for File {
+    fn drop(self) {
+        // Auto-close on drop if not already closed
+        close_file_raw(self.fd);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File Metadata
+// ---------------------------------------------------------------------------
+
+pub struct Metadata {
+    size: u64,
+    permissions: Permissions,
+    modified: Option<Timestamp>,
+    accessed: Option<Timestamp>,
+    created: Option<Timestamp>,
+    is_file: Bool,
+    is_dir: Bool,
+    is_symlink: Bool,
+}
+
+pub struct Permissions {
+    readonly: Bool,
+}
+
+pub struct Timestamp {
+    seconds: u64,
+    nanos: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Stdin / Stdout / Stderr — Standard streams
+// ---------------------------------------------------------------------------
+//
+// Standard streams are global resources. They are NOT linear — they are
+// shared references to the process-wide standard file descriptors. The
+// `Stdin`, `Stdout`, and `Stderr` types are zero-sized and can be freely
+// copied (they are just wrappers around the OS fd numbers).
+//
+// Example:
+//   fn main() {
+//       let stdin = Stdin::new();
+//       let stdout = Stdout::new();
+//       let mut line = String::new();
+//       stdin.read_line(&mut line)?;
+//       stdout.write_line("You said: {line}");
+//   }
+// ---------------------------------------------------------------------------
+
+pub struct Stdin;
+pub struct Stdout;
+pub struct Stderr;
+
+impl Stdin {
+    fn new() -> Stdin { Stdin }
+
+    // Read a line from stdin (including newline, if present)
+    fn read_line(&self, buf: &mut String) -> Result<usize, IOError> requires IO {
+        let mut byte_buf = Vec::new();
+        let n = self.read_to_end(&mut byte_buf)?;
+        // Convert to string, handling newline
+        // ... (simplified)
+        Ok(n)
+    }
+
+    // Read a single byte
+    fn read_byte(&self) -> Result<u8, IOError> requires IO {
+        let mut buf = [0u8; 1];
+        self.read_exact(&mut buf)?;
+        Ok(buf[0])
+    }
+}
+
+impl Reader for Stdin {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IOError> requires IO {
+        read_stdin_raw(buf)
+    }
+}
+
+// Stdin is Copy — it's a global handle
+impl Copy for Stdin {}
+impl Clone for Stdin { fn clone(&self) -> Stdin { Stdin } }
+
+impl Stdout {
+    fn new() -> Stdout { Stdout }
+
+    // Write a line (appends newline automatically)
+    fn write_line(&self, s: &str) -> Result<(), IOError> requires IO {
+        let mut handle = self;
+        handle.write_all(s.as_bytes())?;
+        handle.write_all("\n".as_bytes())?;
+        handle.flush()
+    }
+
+    // Print without newline
+    fn print(&self, s: &str) -> Result<(), IOError> requires IO {
+        let mut handle = self;
+        handle.write_all(s.as_bytes())?;
+        handle.flush()
+    }
+
+    // Print a formatted value using Show
+    fn print_value<T: Show>(&self, value: T) -> Result<(), IOError> requires IO {
+        self.print(&value.show())
+    }
+}
+
+impl Writer for Stdout {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IOError> requires IO {
+        write_stdout_raw(buf)
+    }
+
+    fn flush(&mut self) -> Result<(), IOError> requires IO {
+        flush_stdout_raw()
+    }
+}
+
+// Stdout is Copy
+impl Copy for Stdout {}
+impl Clone for Stdout { fn clone(&self) -> Stdout { Stdout } }
+
+impl Stderr {
+    fn new() -> Stderr { Stderr }
+
+    fn write_line(&self, s: &str) -> Result<(), IOError> requires IO {
+        let mut handle = self;
+        handle.write_all(s.as_bytes())?;
+        handle.write_all(b"\n")?;
+        handle.flush()
+    }
+}
+
+impl Writer for Stderr {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IOError> requires IO {
+        write_stderr_raw(buf)
+    }
+
+    fn flush(&mut self) -> Result<(), IOError> requires IO {
+        flush_stderr_raw()
+    }
+}
+
+impl Copy for Stderr {}
+impl Clone for Stderr { fn clone(&self) -> Stderr { Stderr } }
+
+// ---------------------------------------------------------------------------
+// Convenience functions
+// ---------------------------------------------------------------------------
+
+// Read the entire contents of a file into a String
+fn read_to_string(path: &str) -> Result<String, IOError> requires IO + FS {
+    let mut file = File::open(path)?;
+    let mut result = String::new();
+    file.read_to_string(&mut result)?;
+    file.close()?;
+    Ok(result)
+}
+
+// Write a string to a file (creating or truncating)
+fn write_string(path: &str, contents: &str) -> Result<(), IOError> requires IO + FS {
+    let mut file = File::create(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.close()
+}
+
+// Append a string to a file
+fn append_string(path: &str, contents: &str) -> Result<(), IOError> requires IO + FS {
+    let mut file = File::append(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.close()
+}
+
+// Copy a file from source to destination
+fn copy_file(src: &str, dst: &str) -> Result<u64, IOError> requires IO + FS {
+    let mut src_file = File::open(src)?;
+    let mut dst_file = File::create(dst)?;
+    let mut total = 0u64;
+    let mut buf = [0u8; 8192];
+    loop {
+        match src_file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                dst_file.write_all(&buf[0..n])?;
+                total = total + (n as u64);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    src_file.close()?;
+    dst_file.close()?;
+    Ok(total)
+}
+
+// Check if a path exists
+fn path_exists(path: &str) -> Bool requires IO + FS {
+    match File::open(path) {
+        Ok(f) => { f.close().ok(); true }
+        Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw OS intrinsics (compiler-provided, unsafe)
+// ---------------------------------------------------------------------------
+
+type RawFd = i32;
+
+unsafe fn open_file_raw(path: &str, mode: FileMode) -> Result<File, IOError>;
+unsafe fn create_file_raw(path: &str, mode: FileMode) -> Result<File, IOError>;
+unsafe fn close_file_raw(fd: RawFd) -> Result<(), IOError>;
+unsafe fn read_fd_raw(fd: RawFd, buf: &mut [u8]) -> Result<usize, IOError>;
+unsafe fn write_fd_raw(fd: RawFd, buf: &[u8]) -> Result<usize, IOError>;
+unsafe fn flush_fd_raw(fd: RawFd) -> Result<(), IOError>;
+unsafe fn seek_fd_raw(fd: RawFd, pos: SeekFrom) -> Result<u64, IOError>;
+unsafe fn sync_file_raw(fd: RawFd) -> Result<(), IOError>;
+unsafe fn dup_file_raw(fd: RawFd) -> Result<RawFd, IOError>;
+unsafe fn truncate_file_raw(fd: RawFd, size: u64) -> Result<(), IOError>;
+unsafe fn file_metadata_raw(fd: RawFd) -> Result<Metadata, IOError>;
+unsafe fn read_stdin_raw(buf: &mut [u8]) -> Result<usize, IOError>;
+unsafe fn write_stdout_raw(buf: &[u8]) -> Result<usize, IOError>;
+unsafe fn flush_stdout_raw() -> Result<(), IOError>;
+unsafe fn write_stderr_raw(buf: &[u8]) -> Result<usize, IOError>;
+unsafe fn flush_stderr_raw() -> Result<(), IOError>;
+unsafe fn string_from_utf8_raw(bytes: Vec<u8>) -> Result<String, IOError>;
