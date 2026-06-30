@@ -1,0 +1,182 @@
+module ai_demo;
+
+import std::core;
+import std::ai;
+import std::collections;
+
+// =============================================================================
+// AI Demo
+// =============================================================================
+//
+// This example demonstrates Helion's AI-native features:
+//   - generate<T> — typed LLM generation
+//   - embed — text embeddings
+//   - semantic_search — semantic search over documents
+//   - complete — code completion
+//   - AI budget tracking
+//
+// Run: helion run examples/ai_demo.hel
+// =============================================================================
+
+// A structured type that can be parsed from LLM output
+struct Sentiment {
+    label: String,      // e.g., "positive", "negative", "neutral"
+    confidence: f32,    // 0.0 to 1.0
+}
+
+struct CodeReview {
+    summary: String,
+    issues: Vec<String>,
+    severity: String,   // "low", "medium", "high", "critical"
+}
+
+struct Document {
+    title: String,
+    content: String,
+}
+
+fn demo_generate() requires AI {
+    println("=== generate<T> Demo ===");
+
+    let llm = LLM::new("claude-3")
+        .with_temperature(0.2)
+        .with_max_tokens(256);
+
+    // Generate a structured Sentiment result
+    let sentiment: Result<Sentiment, AIGenerationError> = generate(
+        &llm,
+        "Classify the sentiment of: 'This product is absolutely amazing! I love it.'"
+    );
+
+    match sentiment {
+        Ok(s) => {
+            println("Sentiment: {s.label} (confidence: {s.confidence})");
+        }
+        Err(e) => {
+            println("Error: {e.show()}");
+        }
+    }
+
+    // Generate an integer
+    let answer: Result<Int, AIGenerationError> = generate(
+        &llm,
+        "What is 2 + 2?"
+    );
+    match answer {
+        Ok(n) => println("Answer: {n}"),
+        Err(e) => println("Parse error: {e.show()}"),
+    }
+}
+
+fn demo_embed() requires AI {
+    println("\n=== embed Demo ===");
+
+    let v1 = embed("The cat sat on the mat");
+    let v2 = embed("A feline rested on the rug");
+    let v3 = embed("The stock market crashed today");
+
+    let sim1 = cosine_similarity(&v1, &v2);
+    let sim2 = cosine_similarity(&v1, &v3);
+
+    println("Similarity (cat vs feline): {sim1:.2}");     // ~0.9
+    println("Similarity (cat vs stock): {sim2:.2}");      // ~0.1
+
+    // Euclidean distance
+    let dist = euclidean_distance(&v1, &v2);
+    println("Euclidean distance: {dist:.2}");             // small
+}
+
+fn demo_semantic_search() requires AI {
+    println("\n=== semantic_search Demo ===");
+
+    let docs = Vec::new();
+    docs.push(Document { title: "Rust Programming".to_string(), content: "Rust is a systems programming language focused on safety and performance.".to_string() });
+    docs.push(Document { title: "Python for Data Science".to_string(), content: "Python is widely used for data analysis, machine learning, and AI.".to_string() });
+    docs.push(Document { title: "Memory Safety".to_string(), content: "Memory safety prevents vulnerabilities like buffer overflows and use-after-free.".to_string() });
+    docs.push(Document { title: "Neural Networks".to_string(), content: "Neural networks are computational models inspired by biological brains.".to_string() });
+
+    let query = "systems programming and memory safety";
+    let results = semantic_search_top_k(query, &docs, 3);
+
+    println("Results for '{query}':");
+    for scored in results {
+        println("  {scored.score:.2}: {scored.item.title}");
+    }
+    // Expected: Memory Safety (0.95), Rust Programming (0.92), Neural Networks (0.40)
+}
+
+fn demo_complete() requires AI {
+    println("\n=== complete Demo ===");
+
+    let context = "fn fibonacci(n: Int) -> Int {\n    if n <= 1 {";
+    let completion = complete(&context);
+
+    println("Context:\n{context}");
+    println("Completion:\n{completion}");
+    // Expected: "        n\n    } else {\n        fibonacci(n - 1) + fibonacci(n - 2)\n    }\n}"
+}
+
+fn demo_budget() requires AI {
+    println("\n=== AI Budget Demo ===");
+
+    let limit = ai_budget_limit();
+    let used = ai_budget_used();
+    let remaining = ai_budget_remaining();
+
+    println("AI Budget:");
+    println("  Limit: {limit}");
+    println("  Used: {used}");
+    println("  Remaining: {remaining}");
+
+    // A function with a declared budget
+    fn process_with_budget(texts: Vec<&str>) requires AI::budget(1000) {
+        let llm = LLM::new("llama-3").with_temperature(0.5);
+        for text in texts {
+            let summary: Result<String, AIGenerationError> = generate(&llm, "Summarize: {text}");
+            // ...
+        }
+    }
+
+    let texts = Vec::new();
+    texts.push("Short text one");
+    texts.push("Short text two");
+    process_with_budget(texts);
+}
+
+fn demo_verified_generation() requires AI {
+    println("\n=== Verified Generation Demo ===");
+
+    // For safety-critical applications, wrap generation in verification
+    fn generate_positive_number() -> Result<Int, AIGenerationError> requires AI {
+        let llm = LLM::new("claude-3").with_temperature(0.0);
+        let result: Result<Int, AIGenerationError> = generate(&llm, "Generate a positive integer between 1 and 100");
+
+        // Verify postconditions
+        match result {
+            Ok(n) => {
+                if n > 0 && n <= 100 {
+                    Ok(n)
+                } else {
+                    Err(AIGenerationError::VerificationFailed(
+                        "generated number out of range".to_string()
+                    ))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    match generate_positive_number() {
+        Ok(n) => println("Generated: {n}"),
+        Err(e) => println("Verification failed: {e.show()}"),
+    }
+}
+
+fn main() requires AI + IO {
+    demo_generate();
+    demo_embed();
+    demo_semantic_search();
+    demo_complete();
+    demo_budget();
+    demo_verified_generation();
+}

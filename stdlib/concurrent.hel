@@ -1,0 +1,536 @@
+module std::concurrent;
+
+import std::core;
+import std::collections;
+
+// =============================================================================
+// Concurrency Module
+// =============================================================================
+//
+// Concurrency is intrinsic to Helion, not an afterthought. This module provides
+// structured concurrency primitives that compose safely with the effect system
+// and linear types.
+//
+// Key features:
+//   - Structured concurrency: tasks are scoped, parent cancels children
+//   - Actor model: location-transparent messaging
+//   - Futures: typed async results with effect polymorphism
+//   - Channels: typed, bounded or unbounded message passing
+//   - Parallel collections: par_map, par_filter, par_reduce
+//   - CRDT-aware distributed state
+//
+// Safety invariants:
+//   - Data races are prevented by the ownership system (no shared mutable state)
+//   - Deadlock freedom is checked by the type system for synchronous channels
+//   - Task cancellation is structured: parent scope cancels children
+//   - Linear channels are closed exactly once
+//
+// Example:
+//   async fn fetch_all(urls: Vec<&str>) -> Vec<Result<String, Error>> {
+//       concurrent {
+//           let handles: Vec<_> = urls.map(|url| spawn fetch(url));
+//           await handles
+//       }
+//   }
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// Future<T> — A placeholder for an async result
+// ---------------------------------------------------------------------------
+//
+// Futures represent a computation that may not have completed yet. They are
+// the result of `spawn` and `async` expressions. Awaiting a Future blocks
+// until the result is available.
+//
+// Futures are linear: they must be awaited exactly once. Forgetting to await
+// is a compile-time error (unless explicitly discarded with `drop`).
+//
+// Example:
+//   let future = spawn compute_expensive(data);
+//   // ... do other work ...
+//   let result = await future;  // Blocks until compute_expensive finishes
+// ---------------------------------------------------------------------------
+
+pub struct Future<T> {
+    // Internal task handle (opaque to user code)
+    handle: TaskHandle,
+    // Phantom marker for the result type (0-multiplicity)
+    _marker: PhantomData<T>,
+}
+
+// TaskHandle is an opaque platform-specific type
+type TaskHandle = usize;
+
+impl<T> Future<T> {
+    // Check if the future has completed without blocking
+    fn is_ready(&self) -> Bool requires Concurrent {
+        future_is_ready_raw(self.handle)
+    }
+
+    // Block until the future completes and return the result.
+    // Consumes the future (linear).
+    fn await(self) -> T requires Concurrent {
+        future_await_raw(self.handle)
+    }
+
+    // Try to get the result without blocking. Returns None if not ready.
+    fn try_await(self) -> Option<T> requires Concurrent {
+        if self.is_ready() {
+            Some(future_await_raw(self.handle))
+        } else {
+            None
+        }
+    }
+
+    // Map the result of a future without blocking the current task
+    fn map<U>(self, f: fn(T) -> U) -> Future<U> requires Concurrent {
+        spawn {
+            let result = self.await();
+            f(result)
+        }
+    }
+}
+
+// Future<T> is NOT Copy (it's linear). It CAN be moved (affine).
+impl<T> Drop for Future<T> {
+    fn drop(self) {
+        // If the future is dropped without awaiting, cancel the task
+        future_cancel_raw(self.handle);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spawn — Launch a new task
+// ---------------------------------------------------------------------------
+//
+// Spawns a new task that executes concurrently. The task may run on the
+// same thread (cooperative) or a different thread (parallel) depending on
+// the scheduler and availability.
+//
+// Effects are propagated: if the closure requires effects E, the spawn
+// expression also requires E.
+//
+// Example:
+//   let f1 = spawn { compute_part_a(data_a) };
+//   let f2 = spawn { compute_part_b(data_b) };
+//   let result_a = await f1;
+//   let result_b = await f2;
+// ---------------------------------------------------------------------------
+
+fn spawn<T, E>(f: fn() -> T requires E) -> Future<T> requires Concurrent + E {
+    spawn_raw(f)
+}
+
+// Spawn on a specific node (distributed)
+fn spawn_on<T, E>(node: NodeId, f: fn() -> T requires E) -> Future<T> requires Concurrent + E + Net {
+    spawn_on_raw(node, f)
+}
+
+// Spawn with a name for debugging/observability
+fn spawn_named<T, E>(name: &str, f: fn() -> T requires E) -> Future<T> requires Concurrent + E {
+    spawn_named_raw(name, f)
+}
+
+// ---------------------------------------------------------------------------
+// par — Parallel execution of multiple tasks
+// ---------------------------------------------------------------------------
+//
+// Execute a collection of closures in parallel and return all results.
+// This is a convenience wrapper over spawn + await.
+//
+// If any task fails (panics), all other tasks are cancelled and the panic
+// is propagated.
+//
+// Example:
+//   let results = par([
+//       || process_image(img1),
+//       || process_image(img2),
+//       || process_image(img3),
+//   ]);
+// ---------------------------------------------------------------------------
+
+fn par<T, E>(tasks: Vec<fn() -> T requires E>) -> Vec<T> requires Concurrent + E {
+    let mut futures = Vec::new();
+    for task in tasks {
+        futures.push(spawn(task));
+    }
+    let mut results = Vec::new();
+    for future in futures {
+        results.push(future.await());
+    }
+    results
+}
+
+// par_map — Parallel map over a collection
+fn par_map<T, U, E>(items: Vec<T>, f: fn(T) -> U requires E) -> Vec<U> requires Concurrent + E {
+    let mut futures = Vec::new();
+    for item in items {
+        futures.push(spawn(|| f(item)));
+    }
+    let mut results = Vec::new();
+    for future in futures {
+        results.push(future.await());
+    }
+    results
+}
+
+// par_filter — Parallel filter over a collection
+fn par_filter<T, E>(items: Vec<T>, pred: fn(&T) -> Bool requires E) -> Vec<T> requires Concurrent + E {
+    let mut futures = Vec::new();
+    for item in items {
+        futures.push(spawn(|| (pred(&item), item)));
+    }
+    let mut results = Vec::new();
+    for future in futures {
+        let (keep, item) = future.await();
+        if keep { results.push(item); }
+    }
+    results
+}
+
+// par_reduce — Parallel reduction
+fn par_reduce<T, E>(items: Vec<T>, f: fn(T, T) -> T requires E) -> T requires Concurrent + E {
+    if items.is_empty() { panic("par_reduce on empty vector") }
+    if items.len() == 1 { return items[0].clone(); }
+    // Recursive divide-and-conquer
+    let mid = items.len() / 2;
+    let left = items[0..mid].to_vec();
+    let right = items[mid..].to_vec();
+    let left_future = spawn(|| par_reduce(left, f));
+    let right_result = par_reduce(right, f);
+    let left_result = left_future.await();
+    f(left_result, right_result)
+}
+
+// ---------------------------------------------------------------------------
+// Channel<T> — Typed message passing between tasks
+// ---------------------------------------------------------------------------
+//
+// Channels are the primary mechanism for safe communication between tasks.
+// They are MPMC (multi-producer, multi-consumer) by default.
+//
+// The channel is split into a Sender and a Receiver. Both are linear:
+//   - Sender: must be used to send or closed exactly once
+//   - Receiver: must be used to receive or closed exactly once
+//
+// Channels can be bounded (with a capacity) or unbounded. Bounded channels
+// block senders when full; unbounded channels grow dynamically.
+//
+// Example:
+//   let (tx, rx) = channel::<Int>();
+//   spawn {
+//       tx.send(42);
+//       tx.close();
+//   };
+//   let value = rx.recv();  // Blocks until value is available
+//   rx.close();
+// ---------------------------------------------------------------------------
+
+pub struct Channel<T> {
+    // Opaque handle to the runtime channel
+    handle: ChannelHandle,
+    _marker: PhantomData<T>,
+}
+
+type ChannelHandle = usize;
+
+pub struct Sender<T> {
+    channel: Channel<T>,
+    closed: Bool,
+}
+
+pub struct Receiver<T> {
+    channel: Channel<T>,
+    closed: Bool,
+}
+
+// Create an unbounded channel
+fn channel<T>() -> (Sender<T>, Receiver<T>) requires Concurrent {
+    let handle = channel_create_raw(0);  // 0 = unbounded
+    let ch = Channel { handle, _marker: PhantomData };
+    (Sender { channel: ch, closed: false }, Receiver { channel: ch, closed: false })
+}
+
+// Create a bounded channel with a given capacity
+fn bounded_channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) requires Concurrent {
+    let handle = channel_create_raw(capacity);
+    let ch = Channel { handle, _marker: PhantomData };
+    (Sender { channel: ch, closed: false }, Receiver { channel: ch, closed: false })
+}
+
+impl<T> Sender<T> {
+    // Send a value. Blocks if the channel is bounded and full.
+    fn send(self, value: T) -> Sender<T> requires Concurrent {
+        channel_send_raw(self.channel.handle, value);
+        self
+    }
+
+    // Try to send without blocking. Returns the value back if the channel is full.
+    fn try_send(self, value: T) -> Result<Sender<T>, (Sender<T>, T)> requires Concurrent {
+        if channel_try_send_raw(self.channel.handle, value) {
+            Ok(self)
+        } else {
+            Err((self, value))
+        }
+    }
+
+    // Close the sender. No more sends are possible after this.
+    fn close(self) requires Concurrent {
+        channel_close_sender_raw(self.channel.handle);
+    }
+
+    // Clone the sender (creates a new producer endpoint)
+    fn clone(&self) -> Sender<T> requires Concurrent {
+        Sender { channel: Channel { handle: self.channel.handle, _marker: PhantomData }, closed: false }
+    }
+}
+
+impl<T> Receiver<T> {
+    // Receive a value. Blocks until one is available or all senders are closed.
+    // Returns None when the channel is closed and empty.
+    fn recv(self) -> (Receiver<T>, Option<T>) requires Concurrent {
+        let value = channel_recv_raw(self.channel.handle);
+        (self, value)
+    }
+
+    // Try to receive without blocking.
+    fn try_recv(self) -> (Receiver<T>, Option<T>) requires Concurrent {
+        let value = channel_try_recv_raw(self.channel.handle);
+        (self, value)
+    }
+
+    // Receive with a timeout.
+    fn recv_timeout(self, dur: Duration) -> (Receiver<T>, Option<T>) requires Concurrent + Time {
+        let value = channel_recv_timeout_raw(self.channel.handle, dur);
+        (self, value)
+    }
+
+    // Close the receiver. Drops pending messages.
+    fn close(self) requires Concurrent {
+        channel_close_receiver_raw(self.channel.handle);
+    }
+
+    // Clone the receiver (creates a new consumer endpoint)
+    fn clone(&self) -> Receiver<T> requires Concurrent {
+        Receiver { channel: Channel { handle: self.channel.handle, _marker: PhantomData }, closed: false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actor Model Primitives
+// ---------------------------------------------------------------------------
+//
+// Actors are the foundation of Helion's distributed computing model. An actor
+// encapsulates state and processes messages serially. Actors can be local
+// or remote — the syntax is the same.
+//
+// The `actor` keyword defines an actor type. The `spawn` function creates
+// an actor instance. The `send` operator sends a message. `await` on a
+// message send waits for the response.
+//
+// Example:
+//   actor Counter {
+//       state { count: Int }
+//       handle increment(n: Int) { self.count += n; }
+//       handle get() -> Int { self.count }
+//   }
+//
+//   let counter = spawn Counter::new(0);
+//   counter.send(increment(5));
+//   let value = await counter.send(get());
+// ---------------------------------------------------------------------------
+
+// ActorHandle<T> is a reference to an actor that accepts messages of type T
+pub struct ActorHandle<M> {
+    id: ActorId,
+    node: NodeId,
+    _marker: PhantomData<M>,
+}
+
+pub type ActorId = u64;
+pub type NodeId = String;
+
+// Send a message to an actor (fire-and-forget)
+fn send<M>(actor: &ActorHandle<M>, msg: M) requires Concurrent + Net {
+    actor_send_raw(actor.id, actor.node.clone(), msg);
+}
+
+// Send a message and await a response
+async fn ask<M, R>(actor: &ActorHandle<M>, msg: M) -> R requires Concurrent + Net {
+    actor_ask_raw(actor.id, actor.node.clone(), msg)
+}
+
+// Spawn an actor on the local node
+fn spawn_actor<S, M>(state: S, handler: fn(&mut S, M)) -> ActorHandle<M> requires Concurrent {
+    spawn_actor_local_raw(state, handler)
+}
+
+// Spawn an actor on a specific node
+fn spawn_actor_on<S, M>(node: NodeId, state: S, handler: fn(&mut S, M)) -> ActorHandle<M> requires Concurrent + Net {
+    spawn_actor_on_raw(node, state, handler)
+}
+
+// ---------------------------------------------------------------------------
+// Select / Join — Composing multiple futures
+// ---------------------------------------------------------------------------
+//
+// Select waits for the first of multiple futures to complete.
+// Join waits for all futures to complete.
+//
+// Example:
+//   let f1 = spawn fetch_url("a.com");
+//   let f2 = spawn fetch_url("b.com");
+//   let (ready, remaining) = select(f1, f2);  // Returns whichever finishes first
+// ---------------------------------------------------------------------------
+
+fn select<T, U>(a: Future<T>, b: Future<U>) -> Result<(T, Future<U>), (Future<T>, U)> requires Concurrent {
+    select_raw(a, b)
+}
+
+fn join<T, U>(a: Future<T>, b: Future<U>) -> (T, U) requires Concurrent {
+    let a_result = a.await();
+    let b_result = b.await();
+    (a_result, b_result)
+}
+
+fn join3<T, U, V>(a: Future<T>, b: Future<U>, c: Future<V>) -> (T, U, V) requires Concurrent {
+    (a.await(), b.await(), c.await())
+}
+
+fn join_vec<T>(futures: Vec<Future<T>>) -> Vec<T> requires Concurrent {
+    let mut results = Vec::new();
+    for future in futures {
+        results.push(future.await());
+    }
+    results
+}
+
+// ---------------------------------------------------------------------------
+// Mutex / RwLock — Synchronization primitives
+// ---------------------------------------------------------------------------
+//
+// These are provided for inter-task synchronization within the same process.
+// In Helion, shared mutable state is discouraged; prefer message passing.
+// However, for performance-critical code, locks are available.
+//
+// The Mutex is a linear resource: the guard must be unlocked exactly once.
+// ---------------------------------------------------------------------------
+
+pub struct Mutex<T> {
+    inner: RawMutex,
+    data: T,
+}
+
+pub struct MutexGuard<T> {
+    mutex: &Mutex<T>,
+}
+
+pub struct RwLock<T> {
+    inner: RawRwLock,
+    data: T,
+}
+
+pub struct RwLockReadGuard<T> {
+    lock: &RwLock<T>,
+}
+
+pub struct RwLockWriteGuard<T> {
+    lock: &RwLock<T>,
+}
+
+impl<T> Mutex<T> {
+    fn new(data: T) -> Mutex<T> { Mutex { inner: raw_mutex_new(), data } }
+
+    // Lock the mutex. Returns a guard that unlocks on drop.
+    fn lock(&self) -> MutexGuard<T> requires Concurrent {
+        raw_mutex_lock(self.inner);
+        MutexGuard { mutex: self }
+    }
+}
+
+impl<T> MutexGuard<T> {
+    fn get(&self) -> &T { &self.mutex.data }
+    fn get_mut(&mut self) -> &mut T { &mut self.mutex.data }
+}
+
+impl<T> Drop for MutexGuard<T> {
+    fn drop(self) { raw_mutex_unlock(self.mutex.inner); }
+}
+
+impl<T> RwLock<T> {
+    fn new(data: T) -> RwLock<T> { RwLock { inner: raw_rwlock_new(), data } }
+
+    fn read(&self) -> RwLockReadGuard<T> requires Concurrent {
+        raw_rwlock_read(self.inner);
+        RwLockReadGuard { lock: self }
+    }
+
+    fn write(&self) -> RwLockWriteGuard<T> requires Concurrent {
+        raw_rwlock_write(self.inner);
+        RwLockWriteGuard { lock: self }
+    }
+}
+
+impl<T> RwLockReadGuard<T> {
+    fn get(&self) -> &T { &self.lock.data }
+}
+
+impl<T> RwLockWriteGuard<T> {
+    fn get(&self) -> &T { &self.lock.data }
+    fn get_mut(&mut self) -> &mut T { &mut self.lock.data }
+}
+
+impl<T> Drop for RwLockReadGuard<T> {
+    fn drop(self) { raw_rwlock_read_unlock(self.lock.inner); }
+}
+
+impl<T> Drop for RwLockWriteGuard<T> {
+    fn drop(self) { raw_rwlock_write_unlock(self.lock.inner); }
+}
+
+// ---------------------------------------------------------------------------
+// Duration — Time representation (same as ai.hel, net.hel)
+// ---------------------------------------------------------------------------
+
+pub struct Duration {
+    seconds: u64,
+    nanos: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Raw concurrency intrinsics (compiler-provided, unsafe)
+// ---------------------------------------------------------------------------
+
+unsafe fn spawn_raw<T, E>(f: fn() -> T requires E) -> Future<T>;
+unsafe fn spawn_on_raw<T, E>(node: NodeId, f: fn() -> T requires E) -> Future<T>;
+unsafe fn spawn_named_raw<T, E>(name: &str, f: fn() -> T requires E) -> Future<T>;
+unsafe fn future_is_ready_raw(handle: TaskHandle) -> Bool;
+unsafe fn future_await_raw<T>(handle: TaskHandle) -> T;
+unsafe fn future_cancel_raw(handle: TaskHandle);
+unsafe fn select_raw<T, U>(a: Future<T>, b: Future<U>) -> Result<(T, Future<U>), (Future<T>, U)>;
+
+unsafe fn channel_create_raw<T>(capacity: usize) -> ChannelHandle;
+unsafe fn channel_send_raw<T>(handle: ChannelHandle, value: T);
+unsafe fn channel_try_send_raw<T>(handle: ChannelHandle, value: T) -> Bool;
+unsafe fn channel_recv_raw<T>(handle: ChannelHandle) -> Option<T>;
+unsafe fn channel_try_recv_raw<T>(handle: ChannelHandle) -> Option<T>;
+unsafe fn channel_recv_timeout_raw<T>(handle: ChannelHandle, dur: Duration) -> Option<T>;
+unsafe fn channel_close_sender_raw(handle: ChannelHandle);
+unsafe fn channel_close_receiver_raw(handle: ChannelHandle);
+
+unsafe fn actor_send_raw<M>(actor_id: ActorId, node: NodeId, msg: M);
+unsafe fn actor_ask_raw<M, R>(actor_id: ActorId, node: NodeId, msg: M) -> R;
+unsafe fn spawn_actor_local_raw<S, M>(state: S, handler: fn(&mut S, M)) -> ActorHandle<M>;
+unsafe fn spawn_actor_on_raw<S, M>(node: NodeId, state: S, handler: fn(&mut S, M)) -> ActorHandle<M>;
+
+unsafe fn raw_mutex_new() -> RawMutex;
+unsafe fn raw_mutex_lock(mutex: RawMutex);
+unsafe fn raw_mutex_unlock(mutex: RawMutex);
+unsafe fn raw_rwlock_new() -> RawRwLock;
+unsafe fn raw_rwlock_read(lock: RawRwLock);
+unsafe fn raw_rwlock_write(lock: RawRwLock);
+unsafe fn raw_rwlock_read_unlock(lock: RawRwLock);
+unsafe fn raw_rwlock_write_unlock(lock: RawRwLock);
+
+type RawMutex = usize;
+type RawRwLock = usize;

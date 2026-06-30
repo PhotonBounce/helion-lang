@@ -1,0 +1,275 @@
+module concurrent_demo;
+
+import std::core;
+import std::concurrent;
+import std::collections;
+
+// =============================================================================
+// Concurrency Demo
+// =============================================================================
+//
+// This example demonstrates Helion's concurrency primitives:
+//   - spawn — launch async tasks
+//   - Future<T> — await async results
+//   - par — parallel execution
+//   - channel — message passing between tasks
+//   - select / join — composing futures
+//   - Mutex / RwLock — shared state synchronization
+//
+// Run: helion run examples/concurrent_demo.hel
+// =============================================================================
+
+fn demo_spawn() requires Concurrent {
+    println("=== spawn Demo ===");
+
+    // Spawn a task that computes a value
+    let future = spawn { compute_sum(1, 100) };
+    println("Task spawned, doing other work...");
+
+    // Await the result
+    let result = future.await();
+    println("Sum from 1 to 100: {result}"); // 5050
+}
+
+fn compute_sum(start: Int, end: Int) -> Int {
+    let mut sum = 0;
+    for i in start..(end+1) {
+        sum = sum + i;
+    }
+    sum
+}
+
+fn demo_par() requires Concurrent {
+    println("\n=== par Demo ===");
+
+    let tasks = Vec::new();
+    tasks.push(|| expensive_computation(1));
+    tasks.push(|| expensive_computation(2));
+    tasks.push(|| expensive_computation(3));
+
+    let results = par(tasks);
+    println("Parallel results: {results.show()}");
+}
+
+fn expensive_computation(id: Int) -> Int {
+    // Simulate work
+    let mut result = 0;
+    for i in 0..1000000 {
+        result = result + i * id;
+    }
+    result
+}
+
+fn demo_channels() requires Concurrent {
+    println("\n=== channel Demo ===");
+
+    // Create an unbounded channel
+    let (tx, rx) = channel::<String>();
+
+    // Spawn a producer task
+    spawn {
+        tx.send("Hello from producer");
+        tx.send("Message 2");
+        tx.send("Message 3");
+        tx.close();
+    };
+
+    // Consumer receives messages
+    loop {
+        let (new_rx, msg) = rx.recv();
+        rx = new_rx;
+        match msg {
+            Some(s) => println("Received: {s}"),
+            None => { println("Channel closed"); break; }
+        }
+    }
+}
+
+fn demo_bounded_channel() requires Concurrent {
+    println("\n=== bounded_channel Demo ===");
+
+    let (tx, rx) = bounded_channel::<Int>(2);  // Capacity 2
+
+    // Fill the channel
+    tx = tx.send(1);
+    tx = tx.send(2);
+
+    // Try to send a third — should fail because channel is full
+    match tx.try_send(3) {
+        Ok(new_tx) => {
+            tx = new_tx;
+            println("Sent 3 successfully");
+        }
+        Err((new_tx, val)) => {
+            tx = new_tx;
+            println("Channel full, could not send {val}");
+        }
+    }
+
+    // Receive to make room
+    let (new_rx, msg) = rx.recv();
+    rx = new_rx;
+    println("Received: {msg.show()}"); // Some(1)
+
+    // Now send should succeed
+    tx = tx.send(3);
+    println("Sent 3 after making room");
+
+    tx.close();
+    rx.close();
+}
+
+fn demo_select() requires Concurrent {
+    println("\n=== select Demo ===");
+
+    let f1 = spawn {
+        // Simulate slow computation
+        sleep(Duration::from_millis(100));
+        "Result from task 1"
+    };
+
+    let f2 = spawn {
+        // Simulate faster computation
+        sleep(Duration::from_millis(50));
+        "Result from task 2"
+    };
+
+    match select(f1, f2) {
+        Ok((result, pending)) => {
+            println("First finished: {result}");
+            let other = pending.await();
+            println("Second finished: {other}");
+        }
+        Err((pending, result)) => {
+            println("First finished: {result}");
+            let other = pending.await();
+            println("Second finished: {other}");
+        }
+    }
+}
+
+fn demo_join() requires Concurrent {
+    println("\n=== join Demo ===");
+
+    let f1 = spawn { fetch_data("user:123") };
+    let f2 = spawn { fetch_data("user:456") };
+    let f3 = spawn { fetch_data("user:789") };
+
+    let (r1, r2, r3) = join3(f1, f2, f3);
+    println("User 123: {r1}");
+    println("User 456: {r2}");
+    println("User 789: {r3}");
+}
+
+fn fetch_data(id: &str) -> String {
+    // Simulate database fetch
+    "Data for {id}".to_string()
+}
+
+fn demo_mutex() requires Concurrent {
+    println("\n=== Mutex Demo ===");
+
+    let counter = Mutex::new(0);
+
+    // Spawn multiple tasks that increment the counter
+    let mut futures = Vec::new();
+    for i in 0..5 {
+        let mut guard = counter.lock();
+        let current = *guard.get();
+        *guard.get_mut() = current + 1;
+        // guard dropped here, unlocking the mutex
+    }
+
+    let guard = counter.lock();
+    println("Final counter: {guard.get()}"); // 5
+}
+
+fn demo_rwlock() requires Concurrent {
+    println("\n=== RwLock Demo ===");
+
+    let data = RwLock::new(Vec::new());
+    data.write().get_mut().push(1);
+    data.write().get_mut().push(2);
+    data.write().get_mut().push(3);
+    data.write().get_mut().push(4);
+    data.write().get_mut().push(5);
+
+    // Multiple readers
+    {
+        let guard1 = data.read();
+        let guard2 = data.read();  // OK: multiple readers allowed
+        println("Read 1: {guard1.get().show()}");
+        println("Read 2: {guard2.get().show()}");
+    }
+
+    // Single writer
+    {
+        let mut guard = data.write();
+        guard.get_mut().push(6);
+        println("After write: {guard.get().show()}"); // [1, 2, 3, 4, 5, 6]
+    }
+}
+
+fn demo_par_map() requires Concurrent {
+    println("\n=== par_map Demo ===");
+
+    let numbers = Vec::new();
+    for i in 1..11 { numbers.push(i); }
+    let squares = par_map(numbers, |n| n * n);
+    println("Squares: {squares.show()}"); // [1, 4, 9, 16, 25, 36, 49, 64, 81, 100]
+}
+
+fn demo_par_reduce() requires Concurrent {
+    println("\n=== par_reduce Demo ===");
+
+    let numbers = Vec::new();
+    for i in 1..11 { numbers.push(i); }
+    let sum = par_reduce(numbers, |a, b| a + b);
+    println("Sum: {sum}"); // 55
+}
+
+fn demo_structured_concurrency() requires Concurrent {
+    println("\n=== Structured Concurrency Demo ===");
+
+    async fn fetch_all(urls: Vec<&str>) -> Vec<Result<String, NetError>> requires Net + IO + Concurrent {
+        concurrent {
+            let handles = Vec::new();
+            for url in urls {
+                handles.push(spawn fetch_url(url));
+            }
+            join_vec(handles)
+        }
+    }
+
+    fn fetch_url(url: &str) -> Result<String, NetError> requires Net + IO {
+        // Simulated fetch
+        Ok("Content from {url}".to_string())
+    }
+
+    let urls = Vec::new();
+    urls.push("https://a.com");
+    urls.push("https://b.com");
+    urls.push("https://c.com");
+    let results = fetch_all(urls).await();
+
+    for result in results {
+        match result {
+            Ok(content) => println("Fetched: {content}"),
+            Err(e) => println("Error: {e.show()}"),
+        }
+    }
+}
+
+fn main() requires Concurrent + IO {
+    demo_spawn();
+    demo_par();
+    demo_channels();
+    demo_bounded_channel();
+    demo_select();
+    demo_join();
+    demo_mutex();
+    demo_rwlock();
+    demo_par_map();
+    demo_par_reduce();
+    demo_structured_concurrency();
+}

@@ -1,0 +1,193 @@
+module collections_demo;
+
+import std::core;
+import std::collections;
+
+// =============================================================================
+// Collections Demo
+// =============================================================================
+//
+// This example demonstrates the core data structures in std::collections:
+//   - Vec<T> — dynamic arrays with refinement types
+//   - Map<K, V> — hash maps
+//   - Set<T> — hash sets
+//   - CRDT types — distributed data structures
+//
+// Run: helion run examples/collections_demo.hel
+// =============================================================================
+
+fn demo_vec() {
+    println("=== Vec Demo ===");
+
+    // Create an empty vector
+    let mut numbers = Vec::new();
+    numbers.push(10);
+    numbers.push(20);
+    numbers.push(30);
+
+    println("Length: {numbers.len()}");        // 3
+    println("Capacity: {numbers.capacity()}"); // >= 3
+
+    // Borrowed access
+    let first: &Int = numbers.get(0).unwrap();
+    println("First element: {first}");         // 10
+
+    // Pop removes and returns the last element
+    let last: Option<Int> = numbers.pop();
+    println("Popped: {last.show()}");            // Some(30)
+    println("Length after pop: {numbers.len()}"); // 2
+
+    // Mutable access
+    numbers.get_mut(0).map(|x| *x = 99);
+    println("After mutation: {numbers.show()}"); // [99, 20]
+
+    // Clear
+    numbers.clear();
+    println("After clear: {numbers.is_empty()}"); // true
+}
+
+fn demo_map() {
+    println("\n=== Map Demo ===");
+
+    let mut scores = Map::new();
+    scores.insert("Alice", 95);
+    scores.insert("Bob", 87);
+    scores.insert("Carol", 92);
+
+    // Borrowed lookup
+    let alice_score: Option<&Int> = scores.get("Alice");
+    println("Alice's score: {alice_score.show()}"); // Some(95)
+
+    // Check existence
+    println("Has Dave? {scores.contains("Dave")}"); // false
+
+    // Update
+    scores.insert("Alice", 97);
+    let new_score: Option<&Int> = scores.get("Alice");
+    println("Alice's new score: {new_score.show()}"); // Some(97)
+
+    // Remove
+    let removed: Option<Int> = scores.remove("Bob");
+    println("Removed Bob's score: {removed.show()}"); // Some(87)
+    println("Has Bob? {scores.contains("Bob")}");      // false
+
+    // Iterate
+    println("All scores:");
+    for (name, score) in scores.iter() {
+        println("  {name}: {score}");
+    }
+}
+
+fn demo_set() {
+    println("\n=== Set Demo ===");
+
+    let mut fruits = Set::new();
+    fruits.insert("apple");
+    fruits.insert("banana");
+    fruits.insert("cherry");
+    fruits.insert("apple");  // Duplicate — ignored
+
+    println("Has apple? {fruits.contains("apple")}");   // true
+    println("Has mango? {fruits.contains("mango")}");   // false
+    println("Set size: {fruits.len()}");                  // 3
+
+    // Set operations
+    let mut citrus = Set::new();
+    citrus.insert("orange");
+    citrus.insert("lemon");
+    citrus.insert("apple");  // Intersection with fruits
+
+    let intersection = fruits.intersection(&citrus);
+    println("Intersection: {intersection.show()}");       // {apple}
+
+    let union = fruits.union(&citrus);
+    println("Union size: {union.len()}");                 // 5
+}
+
+fn demo_crdt_counter() {
+    println("\n=== CRDT GCounter Demo ===");
+
+    // Simulate two replicas
+    let mut replica_a = GCounter::new();
+    let mut replica_b = GCounter::new();
+
+    // Replica A increments
+    replica_a.increment("replica-a", 5);
+    replica_a.increment("replica-a", 3);
+
+    // Replica B increments
+    replica_b.increment("replica-b", 7);
+    replica_b.increment("replica-b", 2);
+
+    println("Replica A value: {replica_a.value()}"); // 8
+    println("Replica B value: {replica_b.value()}"); // 9
+
+    // Merge B into A (simulating network sync)
+    let merged = replica_a.merge(&replica_b);
+    println("Merged value: {merged.value()}");         // 17 (8 + 9)
+
+    // Demonstrate idempotency: merge again, same result
+    let merged2 = merged.merge(&replica_b);
+    println("Idempotent merge: {merged2.value()}");    // 17
+}
+
+fn demo_crdt_orset() {
+    println("\n=== CRDT ORSet Demo ===");
+
+    let mut set = ORSet::new();
+
+    // Add elements with unique tags
+    let tag1 = Uuid::new_v4();
+    let tag2 = Uuid::new_v4();
+    let tag3 = Uuid::new_v4();
+
+    set.add("apple", tag1);
+    set.add("banana", tag2);
+    set.add("cherry", tag3);
+
+    println("Has apple? {set.contains("apple")}");     // true
+    println("Has banana? {set.contains("banana")}");   // true
+
+    // Remove an element (marks its tag as observed)
+    set.remove("banana");
+    println("After remove, has banana? {set.contains("banana")}"); // false
+
+    // Simulating another replica with the same element but different tag
+    let mut other = ORSet::new();
+    let tag4 = Uuid::new_v4();
+    other.add("banana", tag4);  // Different tag — not observed
+    println("Other replica has banana? {other.contains("banana")}"); // true
+
+    // Merge: banana is present because other replica's tag was not observed
+    let merged = set.merge(&other);
+    println("Merged has banana? {merged.contains("banana")}"); // true
+}
+
+fn demo_crdt_lww() {
+    println("\n=== CRDT LWWRegister Demo ===");
+
+    let mut reg_a = LWWRegister::new("initial", "replica-a");
+    let mut reg_b = LWWRegister::new("initial", "replica-b");
+
+    // Both replicas write
+    reg_a.write("value-from-a");  // timestamp = 1
+    reg_b.write("value-from-b");  // timestamp = 1 (same time, tie-break by replica_id)
+
+    println("Register A: {reg_a.read()}"); // value-from-a
+    println("Register B: {reg_b.read()}"); // value-from-b
+
+    // A writes again (higher timestamp)
+    reg_a.write("newer-from-a");  // timestamp = 2
+
+    let merged = reg_a.merge(&reg_b);
+    println("Merged: {merged.read()}");    // newer-from-a (higher timestamp wins)
+}
+
+fn main() requires IO {
+    demo_vec();
+    demo_map();
+    demo_set();
+    demo_crdt_counter();
+    demo_crdt_orset();
+    demo_crdt_lww();
+}

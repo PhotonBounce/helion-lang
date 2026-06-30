@@ -1,0 +1,389 @@
+module std::core;
+
+// =============================================================================
+// Core Types and Primitives
+// =============================================================================
+//
+// This module defines the foundational types, traits, and enums used throughout
+// the Helion standard library. All types here are designed with Helion's
+// unique features in mind:
+//   - Borrowed-by-default semantics (no explicit & needed for most args)
+//   - Linear capabilities (1-multiplicity for resource management)
+//   - Phantom data with 0-multiplicity (erased at runtime)
+//   - Refinement types for lightweight verification
+//
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// Option<T> — A type representing optional values
+// ---------------------------------------------------------------------------
+// Design rationale: Explicit null handling. No `null` pointer exists in
+// safe Helion code. The compiler can eliminate the tag for non-nullable
+// types via niche optimization.
+//
+// Safety invariant: The contained value (if Some) is valid and initialized.
+//
+// Example:
+//   let x: Option<Int> = Some(42);
+//   match x {
+//       Some(v) => println("{v}"),
+//       None => println("missing"),
+//   }
+// ---------------------------------------------------------------------------
+enum Option<T> {
+    Some(T),
+    None,
+}
+
+impl<T> Option<T> {
+    // Returns true if the option is Some
+    fn is_some(&self) -> Bool {
+        match self { Some(_) => true, None => false }
+    }
+
+    // Returns true if the option is None
+    fn is_none(&self) -> Bool {
+        match self { Some(_) => false, None => true }
+    }
+
+    // Unwrap with a default value
+    fn unwrap_or(self, default: T) -> T {
+        match self {
+            Some(v) => v,
+            None => default,
+        }
+    }
+
+    // Map over the contained value (borrowed by default)
+    fn map<U>(self, f: fn(T) -> U) -> Option<U> {
+        match self {
+            Some(v) => Some(f(v)),
+            None => None,
+        }
+    }
+
+    // Map over a borrowed reference without consuming self
+    fn map_ref<U>(&self, f: fn(&T) -> U) -> Option<U> {
+        match self {
+            Some(v) => Some(f(v)),
+            None => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Result<T, E> — A type for error handling without exceptions
+// ---------------------------------------------------------------------------
+// Design rationale: Explicit error propagation. The `?` sugar desugars to
+// early-return on Err. This eliminates the need for exceptions and ensures
+// all error paths are checked at compile time.
+//
+// Safety invariant: Ok contains a valid value; Err contains a valid error.
+// ---------------------------------------------------------------------------
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+impl<T, E> Result<T, E> {
+    // Returns true if the result is Ok
+    fn is_ok(&self) -> Bool {
+        match self { Ok(_) => true, Err(_) => false }
+    }
+
+    // Returns true if the result is Err
+    fn is_err(&self) -> Bool {
+        match self { Ok(_) => false, Err(_) => true }
+    }
+
+    // Convert to Option<T>, discarding the error
+    fn ok(self) -> Option<T> {
+        match self { Ok(v) => Some(v), Err(_) => None }
+    }
+
+    // Convert to Option<E>, discarding the success value
+    fn err(self) -> Option<E> {
+        match self { Ok(_) => None, Err(e) => Some(e) }
+    }
+
+    // Unwrap the Ok value, panicking with the given message on Err
+    fn expect(self, msg: &str) -> T {
+        match self {
+            Ok(v) => v,
+            Err(e) => panic("{msg}: {e}"),
+        }
+    }
+
+    // Map over the Ok value
+    fn map<U>(self, f: fn(T) -> U) -> Result<U, E> {
+        match self {
+            Ok(v) => Ok(f(v)),
+            Err(e) => Err(e),
+        }
+    }
+
+    // Map over the Err value
+    fn map_err<F>(self, f: fn(E) -> F) -> Result<T, F> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(f(e)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ordering — The result of a comparison
+// ---------------------------------------------------------------------------
+// Used by the Ord trait and comparison operations. The `reverse` method
+// allows efficient reversal of ordering without branching.
+// ---------------------------------------------------------------------------
+enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+impl Ordering {
+    // Reverse the ordering (Less <-> Greater, Equal stays)
+    fn reverse(self) -> Ordering {
+        match self {
+            Less => Greater,
+            Equal => Equal,
+            Greater => Less,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PhantomData<T> — A zero-sized type used for type-level markers
+// ---------------------------------------------------------------------------
+// Multiplicity: 0 (erased at runtime). Used to carry type information
+// in structs that don't otherwise hold a value of that type.
+//
+// Example: Raw pointers need PhantomData to tell the borrow checker what
+// they conceptually own, even though the pointer itself is just a number.
+// ---------------------------------------------------------------------------
+struct PhantomData<T> {
+    // Zero fields — this type has size 0
+}
+
+// ---------------------------------------------------------------------------
+// Core Traits
+// ---------------------------------------------------------------------------
+// Traits in Helion are like type classes in Haskell or interfaces in other
+// languages. They define shared behavior across types. The `pub` visibility
+// means these traits are available to all consumers of std::core.
+
+// Clone: Explicit deep copying. Call .clone() to duplicate a value.
+// This is NOT automatic — the programmer must explicitly request a copy.
+pub trait Clone {
+    fn clone(&self) -> Self;
+}
+
+// Copy: Implicit bitwise copy. Types that are Copy can be duplicated
+// without explicit clone() calls. Restricted to small, simple types.
+// Copy implies Clone — you can always clone something that is Copy.
+pub trait Copy: Clone {}
+
+// Drop: Destructor called when a value goes out of scope. Linear types
+// (1-multiplicity) MUST implement Drop. The compiler ensures drop is
+// called exactly once.
+pub trait Drop {
+    fn drop(self);
+}
+
+// Eq: Structural equality. All fields must be compared.
+// The default implementation of neq is !eq, so implementers only need eq.
+pub trait Eq {
+    fn eq(&self, other: &Self) -> Bool;
+    fn neq(&self, other: &Self) -> Bool { !self.eq(other) }
+}
+
+// Ord: Total ordering. Types that can be sorted must implement this.
+// The cmp method returns Ordering rather than a Bool for three-way comparison.
+pub trait Ord: Eq {
+    fn cmp(&self, other: &Self) -> Ordering;
+}
+
+// Show: Convert a value to a human-readable string representation.
+// This is the Helion equivalent of toString / display / Debug in other languages.
+pub trait Show {
+    fn show(&self) -> String;
+}
+
+// Hash: Compute a hash value for use in hash maps and sets.
+pub trait Hash {
+    fn hash(&self) -> u64;
+}
+
+// Default: Construct a default value for a type.
+pub trait Default {
+    fn default() -> Self;
+}
+
+// ---------------------------------------------------------------------------
+// Primitive Type Implementations
+// ---------------------------------------------------------------------------
+
+// Integers are Copy — they are small, fixed-size, and bitwise copyable
+impl Copy for Int {}
+impl Copy for UInt {}
+impl Copy for i8 {}
+impl Copy for i16 {}
+impl Copy for i32 {}
+impl Copy for i64 {}
+impl Copy for u8 {}
+impl Copy for u16 {}
+impl Copy for u32 {}
+impl Copy for u64 {}
+impl Copy for usize {}
+
+impl Clone for Int { fn clone(&self) -> Int { *self } }
+impl Clone for UInt { fn clone(&self) -> UInt { *self } }
+
+impl Eq for Int {
+    fn eq(&self, other: &Int) -> Bool { *self == *other }
+}
+
+impl Ord for Int {
+    fn cmp(&self, other: &Int) -> Ordering {
+        if *self < *other { Less }
+        else if *self > *other { Greater }
+        else { Equal }
+    }
+}
+
+impl Show for Int {
+    fn show(&self) -> String {
+        // Convert integer to decimal string representation
+        int_to_string(*self)
+    }
+}
+
+// Floats are also Copy
+impl Copy for f32 {}
+impl Copy for f64 {}
+
+impl Eq for f32 {
+    fn eq(&self, other: &f32) -> Bool { *self == *other }
+}
+
+impl Ord for f32 {
+    fn cmp(&self, other: &f32) -> Ordering {
+        if *self < *other { Less }
+        else if *self > *other { Greater }
+        else { Equal }
+    }
+}
+
+impl Show for f32 {
+    fn show(&self) -> String { float_to_string(*self) }
+}
+
+// Booleans are Copy
+impl Copy for Bool {}
+
+impl Eq for Bool {
+    fn eq(&self, other: &Bool) -> Bool { *self == *other }
+}
+
+impl Show for Bool {
+    fn show(&self) -> String {
+        if *self { "true" } else { "false" }
+    }
+}
+
+// String is NOT Copy — it owns heap memory. It is Clone.
+impl Clone for String {
+    fn clone(&self) -> String {
+        // Allocate new string and copy bytes
+        String::from_bytes(self.as_bytes())
+    }
+}
+
+impl Eq for String {
+    fn eq(&self, other: &String) -> Bool { self.as_bytes() == other.as_bytes() }
+}
+
+impl Show for String {
+    fn show(&self) -> String { self.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Never type (!) — the type of diverging computations
+// ---------------------------------------------------------------------------
+// The never type can coerce to any type. It is the return type of panics,
+// infinite loops, and early returns. This enables the `?` operator to work
+// uniformly across all return types.
+// ---------------------------------------------------------------------------
+type ! = Never;
+
+// ---------------------------------------------------------------------------
+// Unit type () — the type with exactly one value
+// ---------------------------------------------------------------------------
+// Used for functions that return no meaningful value. It is a zero-sized type.
+// ---------------------------------------------------------------------------
+impl Copy for () {}
+impl Clone for () { fn clone(&self) -> () { () } }
+impl Eq for () { fn eq(&self, other: &()) -> Bool { true } }
+impl Show for () { fn show(&self) -> String { "()" } }
+
+// ---------------------------------------------------------------------------
+// Helper functions (intrinsics — implemented by the compiler)
+// ---------------------------------------------------------------------------
+unsafe fn int_to_string(x: Int) -> String;
+unsafe fn float_to_string(x: f32) -> String;
+unsafe fn panic(msg: &str) -> !;
+
+// ---------------------------------------------------------------------------
+// Option<T> trait implementations
+// ---------------------------------------------------------------------------
+impl<T: Clone> Clone for Option<T> {
+    fn clone(&self) -> Option<T> {
+        match self {
+            Some(v) => Some(v.clone()),
+            None => None,
+        }
+    }
+}
+
+impl<T: Copy> Copy for Option<T> {}
+
+// ---------------------------------------------------------------------------
+// Result<T, E> trait implementations
+// ---------------------------------------------------------------------------
+impl<T: Clone, E: Clone> Clone for Result<T, E> {
+    fn clone(&self) -> Result<T, E> {
+        match self {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(e.clone()),
+        }
+    }
+}
+
+impl<T: Copy, E: Copy> Copy for Result<T, E> {}
+
+// ---------------------------------------------------------------------------
+// Ordering trait implementations
+// ---------------------------------------------------------------------------
+impl Copy for Ordering {}
+impl Clone for Ordering { fn clone(&self) -> Ordering { *self } }
+impl Eq for Ordering {
+    fn eq(&self, other: &Ordering) -> Bool {
+        match (self, other) {
+            (Less, Less) => true,
+            (Equal, Equal) => true,
+            (Greater, Greater) => true,
+            _ => false,
+        }
+    }
+}
+impl Show for Ordering {
+    fn show(&self) -> String {
+        match self {
+            Less => "Less",
+            Equal => "Equal",
+            Greater => "Greater",
+        }
+    }
+}
