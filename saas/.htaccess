@@ -1,0 +1,16 @@
+RewriteEngine On
+RewriteBase /
+
+# Protect sensitive files
+<FilesMatch "^\.">
+    Order allow,deny
+    Deny from all
+</FilesMatch>
+
+# Protect data directory
+RewriteRule ^data/ - [F,L]
+
+# PHP settings
+php_value upload_max_filesize 10M
+php_value post_max_size 10M
+php_value session.gc_maxlifetime 2592000
